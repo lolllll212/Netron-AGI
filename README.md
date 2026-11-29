@@ -380,3 +380,18 @@ endpoints, explicit model discovery, two-worker live concurrency, shared RPM
 pacing, retry telemetry and token/turn reservations. It has **not been run live**.
 See [the live evaluation guide](benchmarks/live-eval/README.md) for credentials,
 budget controls, complete commands and methodological limitations.
+
+## Ecosystem bridge (optional)
+
+Use Netron's governance from Claude Code/Cursor via MCP v2, or from peer agents
+via A2A v1.0, without adding protocol dependencies to the core runtime:
+
+```sh
+pip install -e '.[bridge]'  # or just .[mcp] / .[a2a]
+early-agi-mcp --repo /path/to/repo          # stdio, read-only by default
+early-agi-a2a --repo /path/to/repo          # local governed peer tasks
+early-agi consolidate --sink /path/to/sink.sqlite3 --user-id alice
+```
+
+Offline sleep consolidation uses zero LLM tokens and retains append-only memory
+lineage. See [ecosystem setup, scope, approval and security boundaries](docs/ecosystem-bridge.md).

@@ -127,3 +127,22 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  ecosystem-bridge:
+    name: optional bridge / py${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install protocol extras
+        run: python -m pip install -e ".[dev,bridge]"
+      - name: In-memory MCP, ASGI A2A and spawned offline consolidation
+        run: python -m pytest -v tests/test_consolidator.py tests/test_bridge_workspace.py tests/test_mcp_server.py tests/test_a2a_bridge.py

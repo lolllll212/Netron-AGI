@@ -194,3 +194,17 @@ The deterministic agent loop, end to end.
 - Emit null rollback-savings deltas for partial/mismatched arms. Passing race
   winners no longer inherit losers' rollback flags; branch/trigger metadata and
   actual rollback event totals preserve the full audit trail.
+
+### Step 3 — optional ecosystem bridge
+
+- Add explicit zero-LLM `early-agi consolidate` / `early-agi-consolidate` with
+  scoped commit cursors, recurring structural L1/L2 promotion, append-only
+  supersession, reflex decay receipts, replay-gated fusion and WAL checkpoints.
+- Add official MCP v2 `MCPServer` adapter with six small tools, two read-only
+  resources, stdio default and loopback Streamable HTTP.
+- Add official A2A v1.0 JSONRPC and HTTP+JSON routes, Agent Card, locally approved
+  task execution, isolated candidate patches, receipts and cancellation cleanup.
+  Outbound specialist artifacts must pass local gates before commit.
+- Isolate SDKs in `[mcp]`, `[a2a]` and `[bridge]` extras. Add in-memory/ASGI tests,
+  spawned consolidation checks and optional Windows/Linux CI coverage. Core
+  runtime defaults and the deterministic benchmark cost model are unchanged.
