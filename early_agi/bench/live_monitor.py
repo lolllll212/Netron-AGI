@@ -44,9 +44,11 @@ class LiveMonitor:
                     )
                 )
 
-    def failure(self, exc, *, transport=False):
+    def failure(self, exc, *, transport=False, latency_ms=None):
         with self._lock:
             detail = {"type": type(exc).__name__, "message": self.safe(exc), "transport": transport}
+            if latency_ms is not None:
+                detail["latency_ms"] = round(latency_ms, 3)
             self.errors.append(detail)
             if transport:
                 self.consecutive_failures += 1

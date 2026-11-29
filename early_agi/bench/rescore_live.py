@@ -7,7 +7,7 @@ import copy
 import json
 from pathlib import Path
 
-from .metrics import LIVE_SCORING, live_efficiency_summary, score_live_task
+from .metrics import LIVE_SCORING, live_efficiency_summary, live_rollbacks_avoided, score_live_task
 
 
 def rescore_report(report):
@@ -26,6 +26,8 @@ def rescore_report(report):
     for arm in result["arms"].values():
         arm["tasks"] = [score_live_task(task) for task in arm["tasks"]]
         arm.update(live_efficiency_summary(arm["tasks"]))
+    for arm in result["arms"].values():
+        arm["rollbacks_avoided"] = live_rollbacks_avoided(result["arms"].get("baseline"), arm)
     return result
 
 

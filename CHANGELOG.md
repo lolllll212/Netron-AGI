@@ -182,3 +182,15 @@ The deterministic agent loop, end to end.
   an invented finite token-speedup ratio.
 - Added an offline re-scoring command preserving source evidence and experiment
   validity flags, without overwriting the original report or making API calls.
+
+### Live race failure fixes
+
+- Release in-flight token leases in `finally` for timeouts, errors and interrupts;
+  keep uncertain provider consumption separately budget-charged, including failed
+  attempts before a successful retry. Release unused retry-slot reservations.
+- Measure failed live request elapsed latency and verify jittered read-timeout
+  retries. Switch failed speculative batches to sequential execution when remaining
+  budgets and the transport circuit permit it; never grant extra turns.
+- Emit null rollback-savings deltas for partial/mismatched arms. Passing race
+  winners no longer inherit losers' rollback flags; branch/trigger metadata and
+  actual rollback event totals preserve the full audit trail.

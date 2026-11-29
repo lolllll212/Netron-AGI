@@ -47,7 +47,9 @@ def test_timeouts_stop_remaining_arms_and_preserve_redacted_detail(tmp_path):
     assert report["arms"]["baseline"]["completed_tasks"] == 1
     assert report["arms"]["baseline"]["planned_tasks"] == 4
     assert "timed out" in report["errors"][0]["message"]
-    assert report["arms"]["baseline"]["unresolved_token_reservations"] > 0
+    assert report["arms"]["baseline"]["unresolved_token_reservations"] == 0
+    assert report["arms"]["baseline"]["unknown_usage_token_upper_bound"] > 0
+    assert report["arms"]["baseline"]["provider_usage_complete"] is False
     stored = (tmp_path / "report.json").read_text()
     assert json.loads(stored) == report
     assert "nvapi-secret" not in stored + str(logs)

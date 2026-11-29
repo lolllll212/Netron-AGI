@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import threading
+import time
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -25,7 +26,7 @@ from .escalation import StallTracker
 from .fixtures import builtin_fixtures, hard_stall_fixtures, tangled_fixtures
 from .gates import apply_edits
 from .live_monitor import LiveMonitor, checkpoint, stderr_progress
-from .metrics import LIVE_SCORING, live_efficiency_summary, score_live_task
+from .metrics import LIVE_SCORING, live_efficiency_summary, live_rollbacks_avoided, score_live_task
 from .records import ArmState, AttemptExecution
 from .routers import OpenAICompatiblePatchRouter
 from .runner import ABBenchmark
@@ -42,7 +43,8 @@ class BudgetRouter:
     """Coordinator-shared token/turn reservations, including parallel requests.
 
     UTF-8 bytes conservatively bound input tokens for byte-based model tokenizers.
-    Reserve the full bound until usage arrives; retain it on transport errors.
+    Release active reservations in finally. Track uncertain provider consumption
+    separately as a conservative budget charge, never as an in-flight lease.
     This is a local safety bound, not a dollar/billing guarantee.
     """
 
@@ -56,6 +58,8 @@ class BudgetRouter:
         self.token_budget, self.k, self.max_tokens = token_budget, k, max_tokens
         self.reserved = 0
         self.spent = 0
+        self.in_flight = 0
+        self.unknown_usage_upper_bound = 0
         self.turns = 0
         self._lock = threading.Lock()
 
@@ -74,6 +78,7 @@ class BudgetRouter:
         bound = sum(len(m["content"].encode("utf-8")) for m in clean.messages()) + self.max_tokens + 512
         # Include worst-case retry reservations: failures may have consumed usage
         # even if an upstream 5xx obscures the successful provider response.
+        unit_bound = bound
         bound *= 1 + max(self.fast.max_retries, self.deep.max_retries)
         with self._lock:
             if self.monitor.stopped:
@@ -86,31 +91,69 @@ class BudgetRouter:
                 raise RuntimeError("arm token reservation budget exhausted")
             self.turns += 1
             self.reserved += bound
+            self.in_flight += bound
         client = self.deep if request.orchestrator == "reframe" else self.fast
+        reply = None
+        failure = None
+        started = time.perf_counter()
         try:
             with self.monitor.waiting(model=client.model, timeout=client.timeout_s):
                 reply = client.propose(clean)
-        except Exception as exc:
+            self.monitor.success()
+            self.monitor.emit("grading_start", tokens=reply.tokens)
+            return reply
+        except BaseException as exc:
+            failure = exc
+            if not isinstance(exc, Exception):
+                raise
             transport = isinstance(exc, (LLMUnavailable, OSError, HTTPException, urllib.error.URLError)) or (
                 isinstance(exc, LLMError) and "returned HTTP" in str(exc)
             )
-            self.monitor.failure(exc, transport=transport)
+            self.monitor.failure(exc, transport=transport, latency_ms=(time.perf_counter() - started) * 1000)
             raise
-        self.monitor.success()
-        with self._lock:
-            self.spent += reply.tokens
-            self.reserved += max(0, reply.tokens) - bound
-        self.monitor.emit("grading_start", tokens=reply.tokens)
-        return reply
+        finally:
+            # Always close the local lease, including interrupts and worker
+            # timeouts. Unknown server-side consumption stays budget-charged in
+            # a separate account; release is NOT evidence of zero billing.
+            with self._lock:
+                self.in_flight -= bound
+                self.reserved -= bound
+                if reply is not None:
+                    self.spent += reply.tokens
+                    self.reserved += reply.tokens
+                    unknown = min(bound, unit_bound * int(reply.raw.get("uncertain_usage_attempts", 0)))
+                else:
+                    attempts = getattr(failure, "uncertain_usage_attempts", None)
+                    unknown = bound if attempts is None else min(bound, unit_bound * attempts)
+                self.unknown_usage_upper_bound += unknown
+                self.reserved += unknown
 
     def telemetry(self):
-        return {
-            "tokens": self.spent,
-            "token_reservations": self.reserved,
-            "unresolved_token_reservations": max(0, self.reserved - self.spent),
-            "rate_limit_retries": self.fast.rate_limit_retries + self.deep.rate_limit_retries,
-            "requests_sent": self.fast.requests_sent + self.deep.requests_sent,
-        }
+        with self._lock:
+            return {
+                "tokens": self.spent,
+                "token_reservations": self.reserved,
+                "unresolved_token_reservations": self.in_flight,
+                "unknown_usage_token_upper_bound": self.unknown_usage_upper_bound,
+                "provider_usage_complete": self.unknown_usage_upper_bound == 0,
+                "rate_limit_retries": self.fast.rate_limit_retries + self.deep.rate_limit_retries,
+                "requests_sent": self.fast.requests_sent + self.deep.requests_sent,
+            }
+
+
+def _live_attempt(benchmark, **kwargs):
+    """Keep the offline runner unchanged; errors get observed live elapsed time."""
+    started = time.perf_counter()
+    result = benchmark._run_router_attempt(**kwargs)
+    if result.record.error:
+        elapsed = (time.perf_counter() - started) * 1000
+        result = replace(
+            result,
+            record=replace(
+                result.record, latency_ms=elapsed, cost={**result.record.cost, "latency_ms": elapsed}
+            ),
+        )
+    return result
 
 
 class LiveArm(ABBenchmark):
@@ -122,15 +165,26 @@ class LiveArm(ABBenchmark):
         self.max_workers = min(2, max(1, max_workers))
         self.races = 0
         self.rollback_events = 0
+        self.task_races = []
+        self._task_rollback_start = 0
+        self._sequential_only = False
         self.recall_streak = 0
         self.tracker = StallTracker()
 
     def _run_task(self, **kwargs):
         budget = self.k
+        self.task_races = []
+        self._task_rollback_start = self.rollback_events
+        self._sequential_only = False
         try:
             return super()._run_task(**kwargs)
         finally:
             self.k = budget
+
+    def _run_reflex_attempt(self, **kwargs):
+        result = super()._run_reflex_attempt(**kwargs)
+        self.rollback_events += int(result.record.rollback)
+        return result
 
     def _request(self, **kwargs):
         request = super()._request(**kwargs)
@@ -144,7 +198,19 @@ class LiveArm(ABBenchmark):
         )
 
     def _run_router_attempt(self, **kwargs):
+        started = time.perf_counter()
         result = super()._run_router_attempt(**kwargs)
+        if result.record.error:
+            elapsed = (time.perf_counter() - started) * 1000
+            result = replace(
+                result,
+                record=replace(
+                    result.record, latency_ms=elapsed, cost={**result.record.cost, "latency_ms": elapsed}
+                ),
+            )
+        result = replace(
+            result, record=replace(result.record, attempt=max(kwargs["request"].attempt, self.router.turns))
+        )
         record = result.record
         if self.router.monitor.stopped or self.router.budget_exhausted:
             self.k = kwargs["request"].attempt
@@ -153,7 +219,7 @@ class LiveArm(ABBenchmark):
         self.tracker.observe(record)
         self.recall_streak = self.tracker.recall_streak
         remaining = self.k - self.router.turns
-        if self.mode != "netron_race" or self.recall_streak < 1 or remaining < 2:
+        if self.mode != "netron_race" or self._sequential_only or self.recall_streak < 1 or remaining < 2:
             return result
         self.races += 1
         request, fixture, root = kwargs["request"], kwargs["fixture"], kwargs["root"]
@@ -173,7 +239,8 @@ class LiveArm(ABBenchmark):
                         attempt=request.attempt + index + 1,
                         orchestrator="reframe" if index else "repair",
                     )
-                    return worker._run_router_attempt(
+                    return _live_attempt(
+                        worker,
                         request=branch_request,
                         arm_name="netron",
                         task_index=kwargs["task_index"],
@@ -183,13 +250,57 @@ class LiveArm(ABBenchmark):
                 finally:
                     worker.close()
 
+            def timed_candidate(index):
+                started = time.perf_counter()
+                try:
+                    return candidate(index)
+                except (LLMUnavailable, TimeoutError) as exc:
+                    exc.latency_ms = (time.perf_counter() - started) * 1000
+                    raise
+
+            outcomes = []
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                outcomes = list(pool.map(candidate, range(min(remaining, 2))))
+                futures = [pool.submit(timed_candidate, index) for index in range(min(remaining, 2))]
+                for future in futures:
+                    try:
+                        outcomes.append(future.result())
+                    except (LLMUnavailable, TimeoutError) as exc:
+                        elapsed = float(getattr(exc, "latency_ms", 0))
+                        self.router.monitor.failure(exc, transport=True, latency_ms=elapsed)
+                        error = self._error_record(
+                            attempt=request.attempt,
+                            arm_name="netron",
+                            fixture=fixture,
+                            reason=type(exc).__name__,
+                            rollback=False,
+                        )
+                        error = replace(error, latency_ms=elapsed, cost={**error.cost, "latency_ms": elapsed})
+                        outcomes.append(AttemptExecution(error, (), {}))
             green = [outcome for outcome in outcomes if outcome.record.passed]
             winner = max(green, key=lambda o: (o.record.eta_cog, -o.record.tokens)) if green else result
             if green:
                 apply_edits(root, winner.edits, allowed_paths=fixture.editable_paths)
             self.rollback_events += sum(int(o.record.rollback) for o in outcomes)
+            unavailable = any(o.record.error in {"LLMUnavailable", "TimeoutError"} for o in outcomes)
+            fallback = "not_needed"
+            if unavailable:
+                self._sequential_only = True
+                fallback = (
+                    "not_needed_green_winner"
+                    if green
+                    else "blocked_circuit"
+                    if self.router.monitor.stopped
+                    else "blocked_turn_budget"
+                    if self.router.turns >= self.k
+                    else "blocked_token_budget"
+                    if self.router.budget_exhausted
+                    else "sequential"
+                )
+                self.router.monitor.emit("race_sequential_fallback", status=fallback)
+            # A failed speculative batch may have consumed all remaining turns.
+            # Do not create fictitious extra attempts after that point.
+            if self.router.turns >= self.k or self.router.monitor.stopped or self.router.budget_exhausted:
+                self.k = request.attempt
             all_records = [record, *(o.record for o in outcomes)]
             cost = CognitiveStepCost(
                 discarded_tokens=sum(r.tokens for r in all_records),
@@ -206,9 +317,37 @@ class LiveArm(ABBenchmark):
                 prompt_tokens=record.prompt_tokens + sum(o.record.prompt_tokens for o in outcomes),
                 completion_tokens=record.completion_tokens
                 + sum(o.record.completion_tokens for o in outcomes),
-                rollback=record.rollback or any(o.record.rollback for o in outcomes),
+                rollback=False if green else any(r.rollback for r in all_records),
+                latency_ms=sum(r.latency_ms for r in all_records),
+            )
+            self.task_races.append(
+                {
+                    "attempt": combined.attempt,
+                    "trigger_attempt": record.as_dict(),
+                    "winner_branch": outcomes.index(winner) if green else None,
+                    "pruned_branches": len(outcomes) - int(bool(green)),
+                    "sequential_fallback": fallback,
+                    "branches": [
+                        {
+                            "index": index,
+                            "model": self.router.deep.model if index else self.router.fast.model,
+                            **outcome.record.as_dict(),
+                        }
+                        for index, outcome in enumerate(outcomes)
+                    ],
+                }
             )
             return AttemptExecution(combined, winner.edits, winner.before)
+
+    def serialize_task(self, task):
+        detail = task.as_dict()
+        detail["rollbacks"] = self.rollback_events - self._task_rollback_start
+        for attempt in detail["attempts"]:
+            race = next((event for event in self.task_races if event["attempt"] == attempt["attempt"]), None)
+            if race is not None:
+                attempt["race"] = race
+                attempt["pruned_branches"] = race["pruned_branches"]
+        return score_live_task(detail)
 
 
 def run_live_evaluation(
@@ -357,7 +496,7 @@ def run_live_evaluation(
                             root=root,
                             first_seen=index < len(pack),
                         )
-                        records.append(score_live_task(task.as_dict()))
+                        records.append(benchmark.serialize_task(task))
                         monitor.emit(
                             "task_complete", success=task.success, tokens=task.tokens, reflex=task.reflex_hit
                         )
@@ -400,7 +539,7 @@ def run_live_evaluation(
         report["valid_comparison"] = report["status"] == "completed" and len(arms) == 3 and not monitor.errors
         baseline = report["arms"].get("baseline")
         for arm in report["arms"].values():
-            arm["rollbacks_avoided"] = baseline["rollbacks"] - arm["rollbacks"] if baseline else None
+            arm["rollbacks_avoided"] = live_rollbacks_avoided(baseline, arm)
         checkpoint(checkpoint_path, report)
         monitor.emit("evaluation_end", status=report["status"], checkpoint=checkpoint_path)
     return report

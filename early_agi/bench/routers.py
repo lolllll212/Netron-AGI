@@ -141,6 +141,10 @@ class OpenAICompatiblePatchRouter:
                 timeout=self.timeout_s,
                 max_tokens=self.max_tokens,
             )
+        except BaseException as exc:
+            # Preserve per-call accounting even when no PatchResponse exists.
+            exc.uncertain_usage_attempts = client.uncertain_usage_attempts
+            raise
         finally:
             with self._telemetry_lock:
                 self.rate_limit_retries += client.rate_limit_retries
@@ -164,6 +168,7 @@ class OpenAICompatiblePatchRouter:
             raw={
                 "model": reply.model,
                 "usage": usage,
+                "uncertain_usage_attempts": client.uncertain_usage_attempts,
                 "offline": False,
             },
         )

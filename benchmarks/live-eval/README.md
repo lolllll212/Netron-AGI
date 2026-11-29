@@ -186,3 +186,45 @@ launching a paid run. The eight-task pack includes three correlated invariant
 variants. A stronger model may solve all of them without a stall; never force a
 worse baseline or grant hidden fixes just to obtain `races > 0`. Real escalation
 and reframing benefit remain unverified until recorded in a live ledger.
+
+## Live race failure accounting (updated)
+
+Active reservation leases now close in `finally`, including timeout, exhausted
+retry and interrupt paths. `unresolved_token_reservations` reports **in-flight
+leases only**, so it is zero after requests/workers have finished. This does NOT
+establish zero provider usage for a timed-out request:
+
+- `tokens` remains usage observed from successful responses.
+- `unknown_usage_token_upper_bound` separately records conservative charges for
+  attempts with uncertain provider consumption, including a timed-out attempt
+  followed by a successful retry. `provider_usage_complete` is false in that case.
+- `token_reservations` remains the total budget charge: observed usage + uncertain
+  usage upper bounds + currently active leases. Unknown charges remain subject
+  to the same per-arm token budget; cleanup cannot reopen an unlimited budget.
+- Unused retry slots are released, not charged as if they had been sent. Older
+  ledgers used different reservation semantics and must not be interpreted as
+  evidence that an API request was unbilled.
+
+`--request-retries N` retries socket **read** timeouts as well as transient HTTP
+failures, using the shared pacer and jittered exponential backoff. Failed live
+attempts record observed elapsed time across waiting/retries, not the offline
+12 ms grader placeholder. The deterministic offline cost model is unchanged.
+
+If a concurrent branch returns or raises `LLMUnavailable`/worker `TimeoutError`,
+the rest of that task switches to sequential execution. A fallback request is
+issued only if there is no green winner and both turn/token budgets and the
+transport circuit allow it. No extra/free turn is granted: if speculation spent
+all `k` turns, fallback is logged as `blocked_turn_budget`; an open outage circuit
+also blocks further requests. Already in-flight work is joined/cleaned up first.
+
+Winning aggregate race attempts now report `rollback: false`. Their `race`
+metadata retains the triggering failed sequential attempt, every branch's model,
+verdict, error, latency and rollback flag, plus `pruned_branches` and the fallback
+status. Task/arm rollback totals count actual restoration events, including
+pruned branches; they need not equal the winning-attempt flags' sum.
+
+`rollbacks_avoided` is computed only when baseline and compared arm both completed
+identical task plans. It is `null` for aborted, interrupted, budget-limited or
+mismatched arms; partial execution is not credited as savings. Offline rescoring
+also applies this guard to historical ledgers, without reconstructing unknown
+usage or changing the original file.

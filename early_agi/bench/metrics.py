@@ -373,3 +373,24 @@ def live_efficiency_summary(tasks: Sequence[Mapping[str, Any]]) -> dict[str, Any
             second and second_tokens == 0 and all(t.get("success") and t.get("reflex_hit") for t in second)
         ),
     }
+
+
+def live_rollbacks_avoided(baseline: Mapping[str, Any] | None, arm: Mapping[str, Any]) -> int | None:
+    """Only compare complete, identical task plans; partial arms are not savings."""
+
+    def complete(value):
+        return bool(
+            value
+            and value.get("status") == "completed"
+            and value.get("completed_tasks") == value.get("planned_tasks") == len(value.get("tasks", []))
+        )
+
+    if not complete(baseline) or not complete(arm):
+        return None
+
+    def identities(value):
+        return [(t.get("task_index"), t.get("fixture_id"), t.get("first_seen")) for t in value["tasks"]]
+
+    if identities(baseline) != identities(arm):
+        return None
+    return int(baseline["rollbacks"]) - int(arm["rollbacks"])

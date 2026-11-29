@@ -135,6 +135,7 @@ class OpenAICompatibleClient:
         self.progress = progress
         self.rate_limit_retries = 0
         self.requests_sent = 0
+        self.uncertain_usage_attempts = 0
 
     @classmethod
     def from_settings(cls, tier: str = "fast", settings: Settings | None = None) -> OpenAICompatibleClient:
@@ -196,6 +197,7 @@ class OpenAICompatibleClient:
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "backslashreplace")[:800]
                 last_error = LLMError(f"{self.endpoint} returned HTTP {exc.code}: {detail}")
+                self.uncertain_usage_attempts += int(exc.code != 429)
                 delay = retry_after(exc.headers.get("Retry-After") if exc.headers else None)
                 if exc.code == 429 and attempt < self.max_retries:
                     self.rate_limit_retries += 1
@@ -203,8 +205,10 @@ class OpenAICompatibleClient:
                 if exc.code < 500 and exc.code != 429:
                     raise last_error from exc
             except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                self.uncertain_usage_attempts += 1
                 last_error = LLMUnavailable(f"cannot reach {self.endpoint}: {exc}")
             except json.JSONDecodeError as exc:
+                self.uncertain_usage_attempts += 1
                 last_error = LLMError(f"non-JSON response from {self.endpoint}: {exc}")
             if attempt < self.max_retries:
                 wait = max(delay, min(30.0, 0.5 * (2**attempt)) + random.uniform(0.0, 0.25))
