@@ -164,3 +164,26 @@ def test_chain_only_observations_are_replay_gated(tmp_path):
     report = consolidate(path)
     assert report["promoted_operators"] == 1
     assert consolidate(path)["promoted_operators"] == 0
+
+
+def test_cursor_connection_is_closed_after_pass(tmp_path, monkeypatch):
+    import sqlite3
+
+    import pytest
+
+    import early_agi.core.consolidator as module
+
+    real_connect = sqlite3.connect
+    cursors = []
+
+    def connect(database, *args, **kwargs):
+        connection = real_connect(database, *args, **kwargs)
+        if str(database).endswith(".cursor"):
+            cursors.append(connection)
+        return connection
+
+    monkeypatch.setattr(module.sqlite3, "connect", connect)
+    consolidate(tmp_path / "sink.db")
+    assert len(cursors) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        cursors[0].execute("SELECT 1")

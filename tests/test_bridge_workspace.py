@@ -89,3 +89,33 @@ def test_cli_preserves_demo_dispatch(monkeypatch):
     monkeypatch.setattr(demo, "main", lambda args: calls.append(args) or 0)
     assert cli.main(["--no-dotenv"]) == 0
     assert calls == [["--no-dotenv"]]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_workspace_lease_connection_closes_on_every_exit(tmp_path, monkeypatch, fail):
+    import sqlite3
+
+    import early_agi.bridge.workspace as module
+
+    real_connect = sqlite3.connect
+    connections = []
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(module.sqlite3, "connect", connect)
+    workspace = Workspace(tmp_path)
+    try:
+        with workspace.transaction(), workspace.transaction():
+            assert len(connections) == 1  # nested calls share the same lease
+            if fail:
+                raise RuntimeError("simulated failure")
+    except RuntimeError:
+        assert fail
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connections[0].execute("SELECT 1")
+    # No garbage collection is needed before acquiring a fresh lease.
+    with workspace.transaction():
+        assert connections[-1].in_transaction

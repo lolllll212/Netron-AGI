@@ -9,6 +9,7 @@ import math
 import sqlite3
 import time
 from collections import defaultdict
+from contextlib import closing
 from pathlib import Path
 
 from early_agi.core.adaptation.signatures import StructuralSignature
@@ -60,7 +61,7 @@ def consolidate(sink_path, *, user_id=None, agent_id=None, min_eta=0.15, min_sup
     )
     # A separate maintenance lock serializes passes across processes, without
     # holding a write transaction on the append-only episode store during replay.
-    with sqlite3.connect(graph_path(path, user_id, agent_id) + ".cursor", timeout=30) as db:
+    with closing(sqlite3.connect(graph_path(path, user_id, agent_id) + ".cursor", timeout=30)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY, cursor INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS episodes (hash TEXT PRIMARY KEY, payload TEXT, eta REAL)")
         db.commit()

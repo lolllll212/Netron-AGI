@@ -9,7 +9,7 @@ import os
 import sqlite3
 import tempfile
 import threading
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from early_agi.core.cold_sink import ColdSink, SinkScope
@@ -58,7 +58,9 @@ class Workspace:
             if directory.is_symlink():
                 raise ValueError(".netron may not be a symlink")
             directory.mkdir(exist_ok=True)
-            with sqlite3.connect(directory / "workspace-lock.sqlite3", timeout=30) as db:
+            with closing(
+                sqlite3.connect(directory / "workspace-lock.sqlite3", timeout=30, isolation_level=None)
+            ) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS lease (id INTEGER PRIMARY KEY)")
                 db.execute("BEGIN IMMEDIATE")
                 _LOCAL.active = active | {key}
@@ -81,6 +83,10 @@ class Workspace:
                     yield
                 finally:
                     _LOCAL.active = active
+                    # The lease contains no durable state. Release it explicitly
+                    # on success, failure and cancellation before closing.
+                    if db.in_transaction:
+                        db.rollback()
 
     def _journal(self, checkpoint):
         target = self.root / ".netron/pending.json"
