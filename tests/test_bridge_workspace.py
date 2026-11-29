@@ -119,3 +119,23 @@ def test_workspace_lease_connection_closes_on_every_exit(tmp_path, monkeypatch, 
     # No garbage collection is needed before acquiring a fresh lease.
     with workspace.transaction():
         assert connections[-1].in_transaction
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_workspace_temporary_directory_cleanup_releases_windows_handle(fail):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="netron-lock-cleanup-") as directory:
+        root = Path(directory)
+        workspace = Workspace(root)
+        try:
+            with workspace.transaction():
+                assert (root / ".netron/workspace-lock.sqlite3").is_file()
+                if fail:
+                    raise RuntimeError("simulated cancellation")
+        except RuntimeError:
+            assert fail
+        # Keep Workspace alive through cleanup: success cannot depend on GC.
+        assert workspace.root == root
+    assert not root.exists()  # Windows raises PermissionError here on a leaked handle.

@@ -81,12 +81,13 @@ class Workspace:
                             sink.put("workspace_recovery", pending, scope=self.scope)
                         journal.unlink()
                     yield
+                    db.execute("COMMIT")
                 finally:
                     _LOCAL.active = active
-                    # The lease contains no durable state. Release it explicitly
-                    # on success, failure and cancellation before closing.
+                    # Also release failed/canceled leases or a failed COMMIT.
+                    # closing() then releases the Windows file handle immediately.
                     if db.in_transaction:
-                        db.rollback()
+                        db.execute("ROLLBACK")
 
     def _journal(self, checkpoint):
         target = self.root / ".netron/pending.json"

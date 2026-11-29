@@ -24,8 +24,10 @@ from early_agi.operators.registry import OperatorRegistry
 
 
 def repo(path):
-    (path / "code.py").write_text("def value():\n    return 0\n")
-    (path / "test_code.py").write_text("from code import value\ndef test_value():\n    assert value() == 1\n")
+    (path / "sample_mod.py").write_text("def value():\n    return 0\n")
+    (path / "test_sample_mod.py").write_text(
+        "from sample_mod import value\ndef test_value():\n    assert value() == 1\n"
+    )
 
 
 async def send(http, command, binding="JSONRPC", task_id=None):
@@ -69,18 +71,18 @@ def test_card_audit_and_write_gating(tmp_path, binding):
                 "counterfactual-branch-race",
             }
             audit = await send(http, {"skill": "entanglement-audit"}, binding)
-            assert audit.status.state == TaskState.TASK_STATE_COMPLETED
+            assert audit.status.state == TaskState.TASK_STATE_COMPLETED, audit
             blocked = await send(
                 http,
-                {"skill": "governed-code-repair", "edits": {"code.py": "x=1"}, "allow_writes": True},
+                {"skill": "governed-code-repair", "edits": {"sample_mod.py": "x=1"}, "allow_writes": True},
                 binding,
             )
-            assert blocked.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+            assert blocked.status.state == TaskState.TASK_STATE_INPUT_REQUIRED, blocked
             rejected = await send(http, {"skill": "unsupported"}, binding)
-            assert rejected.status.state == TaskState.TASK_STATE_REJECTED
+            assert rejected.status.state == TaskState.TASK_STATE_REJECTED, rejected
 
     asyncio.run(run())
-    assert "return 0" in (tmp_path / "code.py").read_text()
+    assert "return 0" in (tmp_path / "sample_mod.py").read_text()
 
 
 def test_failed_patch_clean_rollback_and_success_receipt(tmp_path):
@@ -90,14 +92,15 @@ def test_failed_patch_clean_rollback_and_success_receipt(tmp_path):
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
             failed = await send(
-                http, {"skill": "governed-code-repair", "edits": {"code.py": "syntax error !!!"}}
+                http, {"skill": "governed-code-repair", "edits": {"sample_mod.py": "syntax error !!!"}}
             )
-            assert failed.status.state == TaskState.TASK_STATE_FAILED
-            assert "return 0" in (tmp_path / "code.py").read_text()
+            assert failed.status.state == TaskState.TASK_STATE_FAILED, failed
+            assert "return 0" in (tmp_path / "sample_mod.py").read_text()
             good = await send(
-                http, {"skill": "governed-code-repair", "edits": {"code.py": "def value():\n    return 1\n"}}
+                http,
+                {"skill": "governed-code-repair", "edits": {"sample_mod.py": "def value():\n    return 1\n"}},
             )
-            assert good.status.state == TaskState.TASK_STATE_COMPLETED
+            assert good.status.state == TaskState.TASK_STATE_COMPLETED, good
             data = MessageToDict(good.artifacts[0].parts[0].data)
             assert "return 1" in data["diff"]
             with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
@@ -132,7 +135,7 @@ class Specialist(AgentExecutor):
 )
 def test_delegate_verifies_specialist_artifact(tmp_path, content, expected):
     repo(tmp_path)
-    app = create_app(tmp_path, base_url="http://test", executor=Specialist({"code.py": content}))
+    app = create_app(tmp_path, base_url="http://test", executor=Specialist({"sample_mod.py": content}))
     workspace = Workspace(tmp_path)
 
     async def run():
@@ -143,12 +146,12 @@ def test_delegate_verifies_specialist_artifact(tmp_path, content, expected):
             registry = OperatorRegistry()
             assert delegate.register(registry).mutates
             result = await delegate.delegate("http://test", "repair value()")
-            assert result["status"] == expected
+            assert result["status"] == expected, result
             with pytest.raises(ValueError, match="allowlisted"):
                 await delegate.delegate("http://unapproved", "repair")
 
     asyncio.run(run())
-    assert (tmp_path / "code.py").read_text() == (
+    assert (tmp_path / "sample_mod.py").read_text() == (
         content if expected == "completed" else "def value():\n    return 0\n"
     )
 
@@ -164,7 +167,7 @@ def test_api_key_and_path_traversal(tmp_path):
             assert (await http.post("/rpc", json={})).status_code == 401
             http.headers["X-Netron-Key"] = "local-test-key"
             failed = await send(http, {"skill": "governed-code-repair", "edits": {"../escaped.py": "x=1"}})
-            assert failed.status.state == TaskState.TASK_STATE_FAILED
+            assert failed.status.state == TaskState.TASK_STATE_FAILED, failed
             assert not (tmp_path.parent / "escaped.py").exists()
 
     asyncio.run(run())
@@ -186,7 +189,7 @@ def test_cancel_waits_for_worker_and_restores_before_canceled(tmp_path):
         def operate(self, command):
             started.set()
             assert finish.wait(10)
-            (tmp_path / "code.py").write_text("late worker mutation")
+            (tmp_path / "sample_mod.py").write_text("late worker mutation")
             return {"status": "completed"}
 
     executor = SlowExecutor(GovernanceTools(tmp_path, allow_writes=True))
@@ -213,11 +216,11 @@ def test_cancel_waits_for_worker_and_restores_before_canceled(tmp_path):
             await asyncio.sleep(0.02)
             finish.set()
             result = await asyncio.wait_for(cancel, 10)
-            assert result.status.state == TaskState.TASK_STATE_CANCELED
+            assert result.status.state == TaskState.TASK_STATE_CANCELED, result
             await client.close()
 
     asyncio.run(run())
-    assert "return 0" in (tmp_path / "code.py").read_text()
+    assert "return 0" in (tmp_path / "sample_mod.py").read_text()
 
 
 def test_counterfactual_candidates_are_isolated_and_winner_verified(tmp_path):
@@ -231,15 +234,15 @@ def test_counterfactual_candidates_are_isolated_and_winner_verified(tmp_path):
                 {
                     "skill": "counterfactual-branch-race",
                     "candidates": [
-                        {"code.py": "def value():\n    return -1\n"},
-                        {"code.py": "def value():\n    return 1\n"},
+                        {"sample_mod.py": "def value():\n    return -1\n"},
+                        {"sample_mod.py": "def value():\n    return 1\n"},
                     ],
                 },
             )
-            assert result.status.state == TaskState.TASK_STATE_COMPLETED
+            assert result.status.state == TaskState.TASK_STATE_COMPLETED, result
             data = MessageToDict(result.artifacts[0].parts[0].data)
             assert data["winner"] == 1
             assert [b["status"] for b in data["branches"]] == ["failed", "completed"]
 
     asyncio.run(run())
-    assert "return 1" in (tmp_path / "code.py").read_text()
+    assert "return 1" in (tmp_path / "sample_mod.py").read_text()
