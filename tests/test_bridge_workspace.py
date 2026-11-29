@@ -127,7 +127,7 @@ def test_workspace_temporary_directory_cleanup_releases_windows_handle(fail):
     from tempfile import TemporaryDirectory
 
     with TemporaryDirectory(prefix="netron-lock-cleanup-") as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         workspace = Workspace(root)
         try:
             with workspace.transaction():
@@ -136,6 +136,6 @@ def test_workspace_temporary_directory_cleanup_releases_windows_handle(fail):
                     raise RuntimeError("simulated cancellation")
         except RuntimeError:
             assert fail
-        # Keep Workspace alive through cleanup: success cannot depend on GC.
-        assert workspace.root == root
+    # Keep Workspace alive through cleanup: success cannot depend on GC.
+    assert workspace.root == root
     assert not root.exists()  # Windows raises PermissionError here on a leaked handle.
