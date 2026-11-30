@@ -468,6 +468,65 @@ class ColdSink:
             rows = self._conn.execute(sql, params).fetchall()
         return [self._decode(row) for row in rows]
 
+    def trace(self, run_id: str | None = None, *, limit: int = 50) -> dict[str, Any]:
+        """Compact chronological WAL receipts; never return raw files or patches.
+
+        Totals cover the returned window only. Commit scopes, not content-addressed
+        state scopes, identify runs when identical payloads have been reused.
+        """
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be in [1,1000]")
+        with self._lock:
+            runs = self._conn.execute(
+                "SELECT run_id, MAX(id) FROM state_commits WHERE run_id IS NOT NULL "
+                "GROUP BY run_id ORDER BY MAX(id) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            selected = runs[0][0] if runs and run_id in (None, "latest") else run_id
+            if selected is None or selected == "latest":
+                return {"run_id": None, "runs": [], "events": [], "totals": {"tokens": 0, "rollbacks": 0}}
+            rows = self._conn.execute(
+                "SELECT s.hash,s.parent_hash,s.scale,s.kind,s.payload,s.eta_cog,c.created_at,"
+                "c.user_id,c.agent_id,c.run_id,c.branch_id FROM state_commits c "
+                "JOIN states s ON s.hash=c.hash WHERE c.run_id=? ORDER BY c.id DESC LIMIT ?",
+                (selected, limit),
+            ).fetchall()
+        if not rows:
+            raise KeyError(f"run not found: {selected}")
+        events = []
+        for row in reversed(rows):
+            record = self._decode(row)
+            payload = record.payload
+            events.append(
+                {
+                    "hash": record.short,
+                    "kind": record.kind,
+                    "created_at": record.created_at,
+                    "directive": str(payload.get("directive", ""))[:200],
+                    "gates": {
+                        str(k)[:100]: str(v)[:100] for k, v in list(payload.get("gates", {}).items())[:20]
+                    }
+                    if isinstance(payload.get("gates"), dict)
+                    else {},
+                    "tokens": max(
+                        0,
+                        int(
+                            payload.get("tokens", (payload.get("cost") or {}).get("discarded_tokens", 0)) or 0
+                        ),
+                    ),
+                    "rollback": bool(payload.get("rollback", False)),
+                }
+            )
+        return {
+            "run_id": selected,
+            "runs": [r[0] for r in runs],
+            "events": events,
+            "totals": {
+                "tokens": sum(e["tokens"] for e in events),
+                "rollbacks": sum(e["rollback"] for e in events),
+            },
+        }
+
     def lineage(self, digest: str, *, limit: int = 256) -> list[SinkRecord]:
         chain: list[SinkRecord] = []
         seen: set[str] = set()

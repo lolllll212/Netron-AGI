@@ -6,9 +6,11 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ..backends import available_backends
 from ..config import Settings
@@ -53,10 +55,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=("parse", "check", "compile", "ir", "run"),
+        choices=("parse", "check", "compile", "ir", "run", "trace"),
         help="pipeline stage to execute",
     )
     parser.add_argument("file", nargs="?", default="-", help="Gauge source file, or - for stdin")
+    parser.add_argument("--sink", default=".netron/sink.sqlite3", help="ColdSink WAL database for trace")
+    parser.add_argument("--limit", type=int, default=50, help="trace window (1-1000)")
+    parser.add_argument("--json", action="store_true", help="machine-readable trace")
     parser.add_argument("--root", default=".", help="workspace root for run (default: current directory)")
     parser.add_argument(
         "--backend",
@@ -71,6 +76,34 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "trace":
+        import sqlite3
+
+        from ..core.cold_sink import ColdSink, SinkError
+
+        try:
+            if not Path(args.sink).is_file():
+                raise FileNotFoundError(f"sink not found: {args.sink}")
+            with ColdSink(args.sink) as sink:
+                trace = sink.trace(None if args.file == "-" else args.file, limit=args.limit)
+        except (OSError, KeyError, ValueError, SinkError, sqlite3.Error) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _write(_dump(trace, compact=True), args.output)
+        else:
+            lines = [f"Run: {trace['run_id'] or '(none)'}", "Recent runs: " + ", ".join(trace["runs"])]
+            for event in trace["events"]:
+                lines.append(
+                    f"{event['created_at']:.3f} {event['kind']} {event['hash']} "
+                    f"directive={event['directive']} gates={event['gates']} "
+                    f"tokens={event['tokens']} rollback={event['rollback']}"
+                )
+            lines.append(
+                f"Window totals: tokens={trace['totals']['tokens']} rollbacks={trace['totals']['rollbacks']}"
+            )
+            _write("\n".join(lines), args.output)
+        return 0
     compact = bool(args.compact)
     try:
         source = _source(args.file)
@@ -95,7 +128,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.backend:
                 settings = replace(settings, backend=args.backend)
                 settings.validate()
-            result = GaugeVM(args.root, settings=settings).run(source, name=args.file)
+            from ..core.cold_sink import ColdSink, SinkScope
+
+            with ExitStack() as stack:
+                # CLI runs get scoped receipts; the VM/default benchmark API is unchanged.
+                sink = stack.enter_context(ColdSink(args.sink, scope=SinkScope(run_id=uuid4().hex)))
+                sink.put("gauge_run_start", {"program": args.file})
+                vm = GaugeVM(args.root, settings=settings, sink=sink)
+                stack.callback(vm.graph.close)
+                result = vm.run(source, name=args.file)
+                sink.put("gauge_run_end", {"gates": result.gates, "status": result.status})
             payload = result.as_dict()
             status = 0 if result.ok else 2
         _write(_dump(payload, compact=compact), args.output)

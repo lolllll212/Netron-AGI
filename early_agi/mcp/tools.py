@@ -5,7 +5,10 @@ from __future__ import annotations
 import base64
 import json
 import tempfile
+from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 from early_agi.backends import get_backend
 from early_agi.bridge.workspace import Workspace
@@ -69,7 +72,19 @@ class GovernanceTools:
             if query_motif:
                 rules = [n for n in rules if query_motif in json.dumps(n["payload"], sort_keys=True)]
                 reflexes = [r for r in reflexes if query_motif in json.dumps(r, sort_keys=True)]
-            return {"rules": rules[:100], "reflexes": reflexes[:100]}
+            # Guidance only: never serialize raw learned patches or source files.
+            summaries = [
+                {
+                    "hash": n["hash"],
+                    "payload": {
+                        k: v
+                        for k, v in n["payload"].items()
+                        if k in {"rule", "strategy_hint", "support", "pattern", "confidence"}
+                    },
+                }
+                for n in rules[:20]
+            ]
+            return _compact({"rules": summaries, "reflexes": reflexes[:20]})
 
     def run_gauge(self, source_or_path, repo_path, allow_writes=False):
         workspace = self.workspace_for(repo_path)
@@ -85,18 +100,21 @@ class GovernanceTools:
             registry = build_default_registry(tmp, allow_shell=False)
             if not allow_writes:
                 registry.isolate_writes(reason="EPISTEMIC_PROBE bridge read-only policy")
-            sink = ColdSink(workspace.sink_path, scope=workspace.scope)
-            vm = GaugeVM(
-                tmp,
-                registry=registry,
-                sink=sink,
-                settings=Settings(
-                    mera_path=graph_path(
-                        workspace.sink_path, workspace.scope.user_id, workspace.scope.agent_id
-                    )
-                ),
-            )
-            try:
+            with ExitStack() as stack:
+                sink = stack.enter_context(
+                    ColdSink(workspace.sink_path, scope=replace(workspace.scope, run_id=uuid4().hex))
+                )
+                vm = GaugeVM(
+                    tmp,
+                    registry=registry,
+                    sink=sink,
+                    settings=Settings(
+                        mera_path=graph_path(
+                            workspace.sink_path, workspace.scope.user_id, workspace.scope.agent_id
+                        )
+                    ),
+                )
+                stack.callback(vm.graph.close)
                 result = vm.run(source).as_dict()
                 result["receipt"] = sink.put(
                     "gauge_bridge_execution",
@@ -106,11 +124,10 @@ class GovernanceTools:
                         "violations": result.get("violations", [])[:10],
                         "mode": "approved" if allow_writes else "EPISTEMIC_PROBE",
                     },
-                    scope=workspace.scope,
                 )
                 if not allow_writes:
                     result["mode"] = "EPISTEMIC_PROBE"
-                    return result
+                    return _gauge_summary(result)
                 if (
                     result.get("violations")
                     or result.get("status") == "error"
@@ -124,10 +141,7 @@ class GovernanceTools:
                     for name in before.keys() | after.keys()
                     if before.get(name) != after.get(name)
                 }
-                return workspace.apply_patch(edits, allow_writes=True) if edits else result
-            finally:
-                vm.graph.close()
-                vm.sink.close()
+                return workspace.apply_patch(edits, allow_writes=True) if edits else _gauge_summary(result)
 
     def recent(self):
         with ColdSink(self.workspace.sink_path, scope=self.workspace.scope) as sink:
@@ -148,3 +162,22 @@ class GovernanceTools:
                 )
                 for row in rows
             ]
+
+
+def _compact(value):
+    """Bound nested tool metadata independently of workspace/source size."""
+    if isinstance(value, dict):
+        return {str(k)[:100]: _compact(v) for k, v in list(value.items())[:20]}
+    if isinstance(value, (list, tuple)):
+        return [_compact(v) for v in value[:20]]
+    return value[:500] if isinstance(value, str) else value
+
+
+def _gauge_summary(result):
+    return _compact(
+        {
+            key: result[key]
+            for key in ("status", "ok", "backend", "mode", "receipt", "gates", "violations", "governor")
+            if key in result
+        }
+    )

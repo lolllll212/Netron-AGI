@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### v0.5.0 Track 2
+
+- Split live evaluation and deterministic fixture packs behind compatible façades.
+- Add `early-agi-gauge trace [run_id|latest] --sink PATH --limit N --json`
+  for compact chronological WAL receipts and window token/rollback totals.
+- Scope CLI/MCP Gauge runs; close SQLite resources deterministically and bound
+  MCP recall/Gauge payloads without source/patch dumps. Add sequential-call and
+  Windows-compatible temporary-directory cleanup regressions.
+- Update checkout/setup-python Actions to v7 as requested; document Windows
+  `.venv-313` stdio setup in [Track 2 instructions](docs/v0.5.0-track2.md).
+
 ### v0.5.0 Phase 1
 
 - Live race arms escalate sequentially before racing; separate deep-tier stall

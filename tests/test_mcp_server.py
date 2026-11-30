@@ -135,3 +135,60 @@ govern eta_min = 0.25, chi_max = 4 {
 
     asyncio.run(run())
     assert (tmp_path / "a.py").read_text() == "x = 1\n"
+
+
+def test_long_lived_sequential_calls_are_compact_and_release_leases():
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        target = root / "sample_mod.py"
+        target.write_text('MARKER = "' + "private-source-marker" * 1000 + '"\n')
+
+        async def run():
+            async with Client(create_server(root, allow_writes=True)) as client:
+                for index in range(3):
+                    snap = decoded(
+                        await client.call_tool("netron_snapshot", {"repo_path": tmp, "label": str(index)})
+                    )
+                    for tool, extra in (
+                        ("scan_entanglement", {}),
+                        ("verify_gates", {"gates": ["syntax_valid"]}),
+                        ("recall_memory", {}),
+                    ):
+                        result = decoded(
+                            await client.call_tool("netron_" + tool, {"repo_path": tmp, **extra})
+                        )
+                        text = json.dumps(result)
+                        assert len(text) < 12000 and "private-source-marker" not in text
+                    decoded(
+                        await client.call_tool(
+                            "netron_rollback", {"repo_path": tmp, "state_hash": snap["state_hash"]}
+                        )
+                    )
+                    # Every call has ended its SQLite transaction/bridge lease.
+                    with closing(
+                        sqlite3.connect(root / ".netron" / "sink.sqlite3", isolation_level=None, timeout=0)
+                    ) as connection:
+                        connection.execute("BEGIN EXCLUSIVE")
+                        try:
+                            connection.execute("SELECT COUNT(*) FROM states").fetchone()
+                        finally:
+                            connection.execute("ROLLBACK")
+
+                    with closing(
+                        sqlite3.connect(
+                            root / ".netron" / "workspace-lock.sqlite3", isolation_level=None, timeout=0
+                        )
+                    ) as lease:
+                        lease.execute("BEGIN IMMEDIATE")
+                        try:
+                            lease.execute("SELECT COUNT(*) FROM lease").fetchone()
+                        finally:
+                            lease.execute("ROLLBACK")
+
+        asyncio.run(run())
+    assert not Path(tmp).exists()
