@@ -345,6 +345,39 @@ class MeraGraph:
             exclude_pattern_ids=excluded,
         )
 
+    def rank_analogies(
+        self, signature: StructuralSignature, min_similarity: float = 0.75, *, latest_only: bool = True
+    ) -> list[AnalogyMatch]:
+        """Rank compatible encodings, retaining ties instead of hiding ambiguity.
+
+        Opt-in read API; historical best_analogy/default encoders are unchanged.
+        A node's named pattern and automatic node alias count as one observation.
+        """
+        query = signature.to_vector()
+        norm = float(np.linalg.norm(query))
+        if norm <= 1e-12:
+            return []
+        retired = self._retired_pattern_ids() if latest_only else set()
+        matches = {}
+        for pattern_id, candidate, hint, meta in self.analogies.patterns:
+            if pattern_id in retired:
+                continue
+            vector = candidate.to_vector()
+            if vector.shape != query.shape:
+                continue  # Different encoder generations are not comparable.
+            denominator = norm * float(np.linalg.norm(vector))
+            if denominator <= 1e-12:
+                continue
+            similarity = float(np.clip(np.dot(query, vector) / denominator, -1, 1))
+            if similarity < min_similarity:
+                continue
+            key = meta.get("node_hash", pattern_id)
+            prior = matches.get(key)
+            if prior is not None and not prior.pattern_id.startswith("node:"):
+                continue
+            matches[key] = AnalogyMatch(pattern_id, round(similarity, 6), hint, dict(meta))
+        return sorted(matches.values(), key=lambda match: (-match.similarity, match.pattern_id))
+
     def recall_decomposition_strategy(
         self,
         signature: StructuralSignature,

@@ -84,11 +84,12 @@ def test_mocked_stall_uses_bounded_parallel_workers_and_accounts_all_requests():
         )
     assert report["budgets"]["max_workers"] == 2
     race = report["arms"]["netron_race"]
-    assert race["races"] == 1
+    # Deep succeeds sequentially: no redundant weak branch is launched.
+    assert race["races"] == 0
     assert race["solve_rate"] == 1
-    assert race["requests_sent"] == 4
-    assert race["tokens"] == 800
-    assert race["rollbacks"] == 3
+    assert race["requests_sent"] == 3
+    assert race["tokens"] == 600
+    assert race["rollbacks"] == 2
     assert race["second_pass_reflex_hits"] == 1
 
 

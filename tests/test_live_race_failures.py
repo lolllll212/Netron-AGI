@@ -141,7 +141,7 @@ def test_read_timeout_retry_has_jitter_backoff_and_real_failed_latency(tmp_path)
 
 
 @pytest.mark.parametrize(
-    "k,success,requests,fallback", [(4, False, 4, "blocked_turn_budget"), (5, True, 5, "sequential")]
+    "k,success,requests,fallback", [(6, False, 6, "blocked_turn_budget"), (7, True, 7, "sequential")]
 )
 def test_concurrent_timeout_falls_back_sequentially_only_within_budget(k, success, requests, fallback):
     fixture = hard_stall_fixtures()[0]
@@ -155,8 +155,11 @@ def test_concurrent_timeout_falls_back_sequentially_only_within_budget(k, succes
             with lock:
                 deep_calls += 1
                 count = deep_calls
-            if count == 1:
+            task = json.loads(json.loads(req.data)["messages"][-1]["content"])["task"]
+            if "boundary-invariant-first" in task:
                 raise TimeoutError("concurrent branch timed out")
+            if count <= 2 or "Coordinate strategy" in task:
+                return response(fixture.candidates[0])
             return response(fixture.fix_candidate)
         return response(fixture.candidates[0])
 
@@ -181,7 +184,7 @@ def test_concurrent_timeout_falls_back_sequentially_only_within_budget(k, succes
     assert race["sequential_fallback"] == fallback
     assert any(b["error"] == "LLMUnavailable" for b in race["branches"])
     if success:
-        assert task["attempts"][-1]["attempt"] == 5
+        assert task["attempts"][-1]["attempt"] == 7
         assert not task["attempts"][-1]["rollback"]
 
 
@@ -192,14 +195,23 @@ def test_escaped_worker_exception_also_uses_sequential_fallback():
     def worker(benchmark, **kwargs):
         if (
             threading.current_thread() is not threading.main_thread()
-            and kwargs["request"].orchestrator == "reframe"
+            and "boundary-invariant-first" in kwargs["request"].task
         ):
             raise LLMUnavailable("worker raised before router")
         return original(benchmark, **kwargs)
 
+    deep_calls = 0
+
     def http(req, **kwargs):
+        nonlocal deep_calls
+        payload = json.loads(req.data)
+        task = json.loads(payload["messages"][-1]["content"])["task"]
+        if payload["model"] == "deep":
+            deep_calls += 1
         candidate = (
-            fixture.fix_candidate if json.loads(req.data)["model"] == "deep" else fixture.candidates[0]
+            fixture.fix_candidate
+            if payload["model"] == "deep" and deep_calls > 2 and "Coordinate strategy" not in task
+            else fixture.candidates[0]
         )
         return response(candidate)
 
@@ -216,11 +228,11 @@ def test_escaped_worker_exception_also_uses_sequential_fallback():
             fixtures=[fixture],
             arms=["netron_race"],
             passes=1,
-            k=5,
+            k=7,
         )
     arm = report["arms"]["netron_race"]
     assert arm["tasks"][0]["success"]
-    assert arm["requests_sent"] == 4
+    assert arm["requests_sent"] == 6
     assert arm["races"] == 1
     assert arm["unresolved_token_reservations"] == 0
 
@@ -229,9 +241,8 @@ def test_winning_race_flag_is_not_polluted_by_losing_branches():
     fixture = hard_stall_fixtures()[0]
 
     def http(req, **kwargs):
-        candidate = (
-            fixture.fix_candidate if json.loads(req.data)["model"] == "deep" else fixture.candidates[0]
-        )
+        task = json.loads(json.loads(req.data)["messages"][-1]["content"])["task"]
+        candidate = fixture.fix_candidate if "boundary-invariant-first" in task else fixture.candidates[0]
         return response(candidate)
 
     with patch("urllib.request.urlopen", side_effect=http), patch("time.sleep"):
@@ -243,6 +254,7 @@ def test_winning_race_flag_is_not_polluted_by_losing_branches():
             fixtures=[fixture],
             arms=["netron_race"],
             passes=1,
+            k=6,
         )
     arm = report["arms"]["netron_race"]
     task = arm["tasks"][0]
@@ -250,7 +262,7 @@ def test_winning_race_flag_is_not_polluted_by_losing_branches():
     assert winner["passed"] and not winner["rollback"]
     assert winner["pruned_branches"] == 1
     assert sum(b["rollback"] for b in winner["race"]["branches"]) == 1
-    assert arm["rollbacks"] == task["rollbacks"] == 3  # two sequential failures + one loser
+    assert arm["rollbacks"] == task["rollbacks"] == 5  # four sequential failures + one loser
 
 
 def test_partial_and_mismatched_arm_deltas_are_null():

@@ -322,6 +322,8 @@ def score_live_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 key: attempt.get(key)
                 for key in ("eta_cog", "verified_drop_bits", "directive", "preflight_probe")
             }
+        if attempt.get("reflex"):
+            attempt["governance"]["preflight_probe"] = False
         attempt["constraints"] = list(
             dict.fromkeys(str(c).strip() for c in attempt.get("constraints", []) if str(c).strip())
         )
@@ -359,6 +361,11 @@ def live_efficiency_summary(tasks: Sequence[Mapping[str, Any]]) -> dict[str, Any
     first_tokens = sum(int(t.get("tokens", 0)) for t in first)
     second_tokens = sum(int(t.get("tokens", 0)) for t in second)
     return {
+        "first_pass_solve_rate": sum(bool(t.get("success")) for t in first) / len(first) if first else None,
+        "second_pass_solve_rate": sum(bool(t.get("success")) for t in second) / len(second)
+        if second
+        else None,
+        "overall_solve_rate": sum(bool(t.get("success")) for t in tasks) / len(tasks) if tasks else None,
         "mean_eta_cog": overall,
         "first_pass_mean_eta_cog": round(mean([float(t["eta_cog"]) for t in first]), 6),
         "overall_mean_eta_cog": overall,

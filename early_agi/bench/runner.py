@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -302,6 +303,30 @@ class ABBenchmark:
             attempt=request.attempt,
             gate_latency=gate_latency_ms(fixture.test_targets),
         )
+        if response.raw.get("candidate_schema_error"):
+            # Live-only rejection metadata; the default offline path is unchanged.
+            record = replace(
+                self._error_record(
+                    attempt=request.attempt,
+                    arm_name=arm_name,
+                    fixture=fixture,
+                    reason="",
+                    rollback=False,
+                ),
+                candidate="candidate_schema_rejected",
+                tokens=response.tokens,
+                prompt_tokens=response.prompt_tokens,
+                completion_tokens=response.completion_tokens,
+                latency_ms=response.latency_ms,
+                cost=cost.as_dict(),
+                gates={"candidate_schema": "FAIL"},
+                constraints=(
+                    str(response.raw["candidate_schema_error"])[:500],
+                    "Return an edits list with allowlisted path and content strings",
+                ),
+                directive="RECALL_SINK",
+            )
+            return AttemptExecution(record=record, edits=(), before={})
         if arm_name == "plain_retry":
             gate = evaluate_baseline_gates(
                 root,

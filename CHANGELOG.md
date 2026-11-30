@@ -6,6 +6,44 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### v0.5.0 Phase 1
+
+- Live race arms escalate sequentially before racing; separate deep-tier stall
+  evidence gates two distinct deep-only candidate strategies within shared caps.
+- Persist live branch edits/receipts in WAL ColdSink with winner/pruned MERA
+  lineage and closed leases. Filter branch constraints; correct reflex governance
+  probe flags without changing the offline cost model.
+- Add explicit exact vs perturbed Pass 2 modes and audited structural-guidance
+  exposure; `alpha_equivalent_v2` retains original task wording and test/literal
+  contracts without v1 arithmetic wrappers or asymmetric added tests.
+- Replace saturated live signatures with normalized name-free production AST
+  shapes. Expose genuine structural ties instead of selecting arbitrary module
+  guidance. Default offline signature/scoring behavior remains unchanged.
+- Add first/second/overall solve rates and normalize lineage/memory file stems.
+  Legacy first-pass `solve_rate` remains backward compatible. No causal
+  transfer or new live-model performance claim is made from offline tests.
+
+
+- Harden live candidate-schema rejection: preserve successful provider usage,
+  reject malformed edits without harness errors, and retain weak-tier escalation.
+- Document the single eight-task/two-pass `langua-super-perturbed-v3.json` run:
+  baseline 6/16 (37.5%), both adaptive dual-tier arms 16/16 (100% observed).
+  Baseline spent 22,595 total tokens (3,766/solve); plastic spent 29,133
+  (1,821/solve), race spent 28,044 (1,753/solve). Both Netron arms use an
+  additional 120B reframer and spent more total tokens than the weak-only
+  baseline; lower tokens/solve is not an isolated architecture or cost effect.
+  Retrieval and ambiguity suppression behaved as intended; race gating avoided
+  speculative launches (0 races), not a demonstration of live racing advantage.
+- Disclose Pass 2 control parity: baseline improved from 2/8 to 4/8, with token
+  speedup 1.181x versus plastic's 1.186x and race's 1.099x, consistent with a
+  surface-form effect or sampling variation. This single run does not isolate a
+  causal memory-transfer benefit. A matched, repeated memory-on/off ablation
+  with identical policy/models/budgets/tasks and only guidance varied is needed.
+  AST-isomorphic hard fixtures intentionally tie; live deep-stall multi-branch
+  execution remains covered by offline scripted tests, not this ledger.
+  See [full evidence, validation and limits](docs/v0.5.0-phase1.md).
+
+
 ## [0.4.0] — 2026-11-26
 
 ### Fixed
