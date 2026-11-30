@@ -58,10 +58,24 @@ jobs:
           python -m early_agi.gauge run examples/netron_plastic.gauge --root . --compact --no-dotenv --output gauge-plastic-run.json
           python -c 'import json; d=json.load(open("gauge-plastic-run.json", encoding="utf-8")); assert d["ok"], d["violations"]; assert d["plasticity"]["enabled"], d; assert d["plasticity"]["probe"]["results"], d'
 
+  native-c:
+    name: native C sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compile and run chunk-boundary tests under ASan/UBSan
+        run: |
+          gcc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -g -Inative/netron_native/csrc \
+            native/netron_native/csrc/netron_hash.c \
+            native/netron_native/csrc/netron_hash_test.c \
+            -o /tmp/netron_hash_test
+          /tmp/netron_hash_test
+
   native:
     name: native / py${{ matrix.python }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -88,6 +102,13 @@ jobs:
         run: python -c "from early_agi._native import NATIVE_AVAILABLE; assert NATIVE_AVAILABLE"
       - name: Native parity and wiring tests
         run: python -m pytest tests/test_native_parity.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
+      - name: Offline benchmark parity with native dispatch
+        run: |
+          python -m early_agi.bench --tasks 10 --k 4 --timeout 60 --compact --output native-report.json
+          python benchmarks/structural-cleanup/check_parity.py native-report.json
+      - name: Full suite with native dispatch
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: python -m pytest
 
   race-hardening:
     name: WAL and worktree hardening / ${{ matrix.os }}

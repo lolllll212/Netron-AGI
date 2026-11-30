@@ -185,36 +185,15 @@ class RepoScanner:
         self.max_entities = max(1, max_entities)
 
     def _scan_files(self) -> tuple[list[Path], bool]:
-        found: list[Path] = []
-        truncated = False
-        # The native scanner walks and reads the tree in parallel; the AST pass
-        # below remains authoritative for aliases and the qualified call graph.
-        if _native.NATIVE_AVAILABLE:
-            try:
-                scanned = _native.scan_python_imports(self.root, sorted(IGNORED_DIRS))
-            except (OSError, RuntimeError, ValueError):
-                scanned = None
-            if scanned is not None:
-                for relative in scanned:
-                    path = self.root / relative
-                    if not path.is_file():
-                        continue
-                    if len(found) >= self.max_files:
-                        truncated = True
-                        break
-                    found.append(path)
-                return found, truncated
-        for path in sorted(self.root.rglob("*.py")):
-            relative = path.relative_to(self.root)
-            if set(relative.parts) & IGNORED_DIRS:
-                continue
-            if not path.is_file():
-                continue
-            if len(found) >= self.max_files:
-                truncated = True
-                break
-            found.append(path)
-        return found, truncated
+        # Path-only enumeration is bounded before the single AST parse pass.
+        # Symlinked Python files are rejected by both native and fallback walks.
+        try:
+            relatives, truncated = _native.walk_python_files(self.root, sorted(IGNORED_DIRS), self.max_files)
+        except (OSError, RuntimeError, ValueError):
+            relatives, truncated = _native.python_walk_python_files(
+                self.root, sorted(IGNORED_DIRS), self.max_files
+            )
+        return [self.root / relative for relative in relatives], truncated
 
     def files(self) -> list[Path]:
         return self._scan_files()[0]

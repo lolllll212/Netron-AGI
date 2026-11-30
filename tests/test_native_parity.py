@@ -220,6 +220,76 @@ def test_repo_scanner_output_is_identical_with_native_and_fallback(
     assert native_graph.truncated == fallback_graph.truncated
 
 
+def test_repo_scanner_rejects_symlinked_python_files_in_both_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "real.py").write_text("import os\n", encoding="utf-8")
+    _symlink_or_skip(tmp_path / "real.py", tmp_path / "link.py")
+
+    native_graph = RepoScanner(tmp_path).scan()
+    monkeypatch.setattr(_native, "NATIVE_AVAILABLE", False)
+    fallback_graph = RepoScanner(tmp_path).scan()
+
+    assert "real.py" in native_graph.modules
+    assert "link.py" not in native_graph.modules
+    assert native_graph.modules == fallback_graph.modules
+    assert native_graph.edges == fallback_graph.edges
+    assert [path.name for path in RepoScanner(tmp_path).files()] == ["real.py"]
+
+
+def test_walk_python_files_is_bounded_and_never_reads_contents(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _build_tree(tmp_path)
+    ignored = ["ignored"]
+    paths, truncated = _native.python_walk_python_files(tmp_path, ignored, 0)
+    assert truncated is False
+    assert paths == sorted(paths)
+    assert "pkg/alpha.py" in paths
+    assert not any(path.startswith("ignored/") for path in paths)
+
+    limited, limited_truncated = _native.python_walk_python_files(tmp_path, ignored, 2)
+    assert limited == paths[:2]
+    assert limited_truncated is True
+    exact, exact_truncated = _native.python_walk_python_files(tmp_path, ignored, len(paths))
+    assert exact == paths
+    assert exact_truncated is False
+    assert _native.python_walk_python_files(tmp_path, ignored, -1) == (paths, False)
+
+    if _native.NATIVE_AVAILABLE:
+        for limit in (0, 2, len(paths), -1):
+            expected = _native.python_walk_python_files(tmp_path, ignored, limit)
+            assert _native.walk_python_files(_native_root(tmp_path), ignored, limit) == expected
+
+    def forbidden_read(*args, **kwargs):
+        raise AssertionError("path enumeration must not read file contents")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden_read)
+    assert _native.walk_python_files(tmp_path, ignored, 2) == (paths[:2], True)
+    monkeypatch.setattr(_native, "NATIVE_AVAILABLE", False)
+    assert _native.walk_python_files(tmp_path, ignored, 2) == (paths[:2], True)
+
+
+def test_repo_scanner_parses_only_the_bounded_selection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for index in range(4):
+        (tmp_path / f"module_{index}.py").write_text(f"import module_{(index + 1) % 4}\n", encoding="utf-8")
+    parsed: list[str] = []
+    original = RepoScanner._parse
+
+    def tracking(self, path, module_id, dotted):
+        parsed.append(module_id)
+        return original(self, path, module_id, dotted)
+
+    monkeypatch.setattr(RepoScanner, "_parse", tracking)
+    graph = RepoScanner(tmp_path, max_files=2).scan()
+
+    assert parsed == ["module_0.py", "module_1.py"]
+    assert list(graph.modules) == parsed
+    assert graph.truncated is True
+
+
 def test_cold_sink_content_hash_does_not_apply_workspace_normalization() -> None:
     from early_agi.core.cold_sink import ColdSink, canonical_json
 
@@ -246,7 +316,7 @@ def test_wrappers_fall_back_cleanly(monkeypatch: pytest.MonkeyPatch, tmp_path: P
 
 @NATIVE_ONLY
 def test_opt_in_timing_comparison_on_repository() -> None:
-    ignored = sorted(IGNORED_DIRS | {".venv-313", "tmp-live"})
+    ignored = sorted(IGNORED_DIRS | {".venv-313", "native-dist", "target", "tmp-live"})
 
     # Warm the filesystem cache so this compares kernels, not first-touch I/O.
     _native.python_hash_workspace_files(REPO_ROOT, ignored)

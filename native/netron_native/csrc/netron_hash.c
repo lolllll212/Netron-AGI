@@ -198,12 +198,27 @@ void netron_sha256_hex_canonical(const uint8_t *data, size_t len,
 
     netron_sha256_init(&ctx);
     while (read_at < len) {
-        size_t chunk_len = len - read_at;
+        size_t chunk_len;
         size_t write_at = 0;
         size_t i;
 
-        if (chunk_len > sizeof(normalized)) {
-            chunk_len = sizeof(normalized);
+        /*
+         * Resolve a CR held from the previous chunk before reserving output
+         * space. Otherwise a full following chunk could append the held CR on
+         * top of 4096 freshly normalized bytes.
+         */
+        if (pending_cr) {
+            if (data[read_at] == (uint8_t)'\n') {
+                normalized[write_at++] = (uint8_t)'\n';
+                read_at += 1U;
+            } else {
+                normalized[write_at++] = (uint8_t)'\r';
+            }
+            pending_cr = 0;
+        }
+        chunk_len = len - read_at;
+        if (chunk_len > sizeof(normalized) - write_at) {
+            chunk_len = sizeof(normalized) - write_at;
         }
         for (i = 0; i < chunk_len; i++) {
             uint8_t byte = data[read_at + i];

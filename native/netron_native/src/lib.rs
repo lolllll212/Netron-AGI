@@ -451,6 +451,23 @@ fn extract_imports(source: &str) -> Vec<String> {
     imports
 }
 
+fn walk_python_files_impl(
+    root: &Path,
+    ignore_dirs: &[String],
+    max_files: usize,
+) -> io::Result<(Vec<String>, bool)> {
+    let mut paths: Vec<String> = collect_files(root, ignore_dirs)?
+        .into_iter()
+        .map(|(_, relative)| relative)
+        .filter(|relative| relative.ends_with(".py"))
+        .collect();
+    let truncated = max_files > 0 && paths.len() > max_files;
+    if truncated {
+        paths.truncate(max_files);
+    }
+    Ok((paths, truncated))
+}
+
 fn scan_python_imports_impl(
     root: &Path,
     ignore_dirs: &[String],
@@ -489,6 +506,22 @@ fn hash_workspace_files(
         .map_err(|error| PyOSError::new_err(format!("cannot hash workspace {display}: {error}")))
 }
 
+/// Return the sorted relative POSIX paths of ``.py`` files below ``root``.
+/// ``max_files=0`` means unlimited; otherwise the result is bounded and the
+/// boolean flag reports that more files were available.
+#[pyfunction]
+#[pyo3(signature = (root, ignore_dirs=Vec::new(), max_files=0))]
+fn walk_python_files(
+    py: Python<'_>,
+    root: PathBuf,
+    ignore_dirs: Vec<String>,
+    max_files: usize,
+) -> PyResult<(Vec<String>, bool)> {
+    let display = root.display().to_string();
+    py.allow_threads(|| walk_python_files_impl(&root, &ignore_dirs, max_files))
+        .map_err(|error| PyOSError::new_err(format!("cannot walk workspace {display}: {error}")))
+}
+
 /// Scan ``.py`` files below ``root`` and return sorted, unique imported module
 /// names keyed by relative POSIX path.
 #[pyfunction]
@@ -521,6 +554,7 @@ fn sha256_hex(py: Python<'_>, data: &Bound<'_, PyBytes>, canonicalize: bool) -> 
 #[pymodule]
 fn netron_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(hash_workspace_files, module)?)?;
+    module.add_function(wrap_pyfunction!(walk_python_files, module)?)?;
     module.add_function(wrap_pyfunction!(scan_python_imports, module)?)?;
     module.add_function(wrap_pyfunction!(sha256_hex, module)?)?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;

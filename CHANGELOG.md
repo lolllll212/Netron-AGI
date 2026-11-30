@@ -14,8 +14,12 @@ All notable changes to this project are documented here. The format follows
   fallbacks and differential parity/timing tests.
 - Harden native walking against symlinks, Windows junction loops, and unreadable
   file diagnostics; add binary/mixed-line-ending, import-scanning, and
-  native-vs-fallback coupling regressions. CI builds and tests the extension on
-  Linux and Windows across Python 3.10/3.13 while the main matrix locks fallback.
+  native-vs-fallback coupling regressions. Bound repository `.py` discovery
+  before the single AST pass, reject symlinked modules identically in native and
+  fallback scanners, and fix a canonical SHA-256 chunk-boundary stack overflow
+  with ASan/UBSan tests. CI builds and tests the extension on Linux and Windows
+  across Python 3.10/3.13, checks native-enabled offline benchmark parity, and
+  keeps the main matrix on the pure-Python fallback.
 
 ### v0.5.0 Track 2
 

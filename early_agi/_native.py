@@ -20,8 +20,10 @@ __all__ = [
     "python_hash_workspace_files",
     "python_scan_python_imports",
     "python_sha256_hex",
+    "python_walk_python_files",
     "scan_python_imports",
     "sha256_hex",
+    "walk_python_files",
 ]
 
 try:  # pragma: no cover - the import branch depends on the build environment
@@ -29,7 +31,7 @@ try:  # pragma: no cover - the import branch depends on the build environment
 except (ImportError, OSError):  # pragma: no cover - fallback environment
     _native_impl = None
 
-_REQUIRED_NATIVE = ("hash_workspace_files", "scan_python_imports", "sha256_hex")
+_REQUIRED_NATIVE = ("hash_workspace_files", "scan_python_imports", "sha256_hex", "walk_python_files")
 NATIVE_AVAILABLE = _native_impl is not None and all(hasattr(_native_impl, name) for name in _REQUIRED_NATIVE)
 
 
@@ -123,6 +125,18 @@ def python_hash_workspace_files(
         canonical = data.replace(b"\r\n", b"\n")
         results.append((relative, hashlib.sha256(canonical).hexdigest(), len(canonical)))
     return results
+
+
+def python_walk_python_files(
+    root: str | os.PathLike[str], ignore_dirs: Iterable[str] = (), max_files: int = 0
+) -> tuple[list[str], bool]:
+    """Pure-Python bounded enumeration of ``.py`` paths."""
+    paths = [relative for _, relative in _walk_files(Path(root), ignore_dirs) if relative.endswith(".py")]
+    limit = max(0, int(max_files))
+    truncated = limit > 0 and len(paths) > limit
+    if truncated:
+        paths = paths[:limit]
+    return paths, truncated
 
 
 def _skip_string(source: str, start: int) -> int:
@@ -357,6 +371,18 @@ def hash_workspace_files(
     return python_hash_workspace_files(root, ignored)
 
 
+def walk_python_files(
+    root: str | os.PathLike[str], ignore_dirs: Iterable[str] = (), max_files: int = 0
+) -> tuple[list[str], bool]:
+    """Enumerate ``.py`` paths without reading file contents."""
+    ignored = [str(item) for item in ignore_dirs]
+    limit = max(0, int(max_files))
+    if NATIVE_AVAILABLE:
+        paths, truncated = _native_impl.walk_python_files(os.fspath(root), ignored, limit)
+        return [str(path) for path in paths], bool(truncated)
+    return python_walk_python_files(root, ignored, limit)
+
+
 def scan_python_imports(
     root: str | os.PathLike[str], ignore_dirs: Iterable[str] = ()
 ) -> dict[str, list[str]]:
@@ -379,3 +405,4 @@ def sha256_hex(data: bytes, canonicalize: bool = False) -> str:
 _python_hash_workspace_files = python_hash_workspace_files
 _python_scan_python_imports = python_scan_python_imports
 _python_sha256_hex = python_sha256_hex
+_python_walk_python_files = python_walk_python_files
