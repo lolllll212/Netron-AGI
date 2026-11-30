@@ -15,3 +15,11 @@ build/
 dist/
 *.egg-info/
 .build_check/
+
+# Explicit ecosystem bridge state (never source artifacts)
+.netron/
+*.sqlite3.cursor
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm

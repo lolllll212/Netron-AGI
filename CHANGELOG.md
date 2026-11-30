@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-11-26
+
+### Fixed
+
+- Offline demo output now uses ASCII `bounded-chi` display labels so redirected
+  Windows cp1252 stdout does not raise `UnicodeEncodeError`. Added full demo
+  subprocess regression coverage for default, CLI and environment backends
+  under strict cp1252 encoding; no UTF-8 environment workaround is required.
+
 ### Added
 
 - Upgrade 2: additive scoped ColdSink v3 WAL storage, expiring branch leases and
@@ -143,3 +152,61 @@ The deterministic agent loop, end to end.
 
 - Initial kernel sketch: cold sink, entropy sensor, governor, tick loop, and the
   swappable `RelaxationBackend` interface with a numpy SVD implementation.
+
+### Path A development
+
+- Added stall-gated offline racing with an independent sequential/reflex archive,
+  explicit failed-progress evidence, and retained failed-attempt token costs.
+- Split the offline racer behind its compatible facade into race models, sandbox
+  lifecycle and coordinator modules; added multi-module invariant stress fixtures.
+- Added NIM-compatible environment aliases, strict text roles, Retry-After/jitter
+  retries, shared pacing and an opt-in eight-task live evaluation command. Live
+  tests use mocked HTTP only. No live model performance claims or results.
+
+### Live evaluation reliability
+
+- Added timestamped task/request/grading progress, 15-second waiting heartbeats,
+  redacted transport error details, and atomic per-task/interrupt checkpoints.
+- Added a shared transport-failure circuit, explicit retry controls (live default:
+  zero retries), live timeout default of 180 seconds, and incomplete-run exit codes.
+- Added `--smoke` (one task/pass/arm/candidate), task/pass/arm selectors, and schema
+  v2 completion/validity metadata so connection failures are not published as
+  model-performance comparisons. Checkpoints preserve results but do not resume.
+
+### Live scoring and telemetry correction
+
+- Added schema v3 resource-normalized external task scoring shared by every live
+  arm, with fixed end-to-end gate-completion credit and cumulative failure/branch
+  costs. Report first-pass and overall means, including reflex replay; preserve
+  original Gauge governance scores/directives separately. Offline parity is unchanged.
+- Removed blank live constraints and stale task-preflight flags; closed passing
+  attempts expose terminal CRYSTALLIZE. Zero-token reflex replay no longer yields
+  an invented finite token-speedup ratio.
+- Added an offline re-scoring command preserving source evidence and experiment
+  validity flags, without overwriting the original report or making API calls.
+
+### Live race failure fixes
+
+- Release in-flight token leases in `finally` for timeouts, errors and interrupts;
+  keep uncertain provider consumption separately budget-charged, including failed
+  attempts before a successful retry. Release unused retry-slot reservations.
+- Measure failed live request elapsed latency and verify jittered read-timeout
+  retries. Switch failed speculative batches to sequential execution when remaining
+  budgets and the transport circuit permit it; never grant extra turns.
+- Emit null rollback-savings deltas for partial/mismatched arms. Passing race
+  winners no longer inherit losers' rollback flags; branch/trigger metadata and
+  actual rollback event totals preserve the full audit trail.
+
+### Step 3 — optional ecosystem bridge
+
+- Add explicit zero-LLM `early-agi consolidate` / `early-agi-consolidate` with
+  scoped commit cursors, recurring structural L1/L2 promotion, append-only
+  supersession, reflex decay receipts, replay-gated fusion and WAL checkpoints.
+- Add official MCP v2 `MCPServer` adapter with six small tools, two read-only
+  resources, stdio default and loopback Streamable HTTP.
+- Add official A2A v1.0 JSONRPC and HTTP+JSON routes, Agent Card, locally approved
+  task execution, isolated candidate patches, receipts and cancellation cleanup.
+  Outbound specialist artifacts must pass local gates before commit.
+- Isolate SDKs in `[mcp]`, `[a2a]` and `[bridge]` extras. Add in-memory/ASGI tests,
+  spawned consolidation checks and optional Windows/Linux CI coverage. Core
+  runtime defaults and the deterministic benchmark cost model are unchanged.

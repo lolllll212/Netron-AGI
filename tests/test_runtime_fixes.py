@@ -222,3 +222,35 @@ def test_coupling_scanner_resolves_qualified_calls_and_reports_truncation(tmp_pa
 
     truncated = RepoScanner(tmp_path, max_files=1).scan()
     assert truncated.truncated is True
+
+
+def test_pytest_gate_ignores_shadowing_code_module_and_imports_repo(tmp_path):
+    from early_agi.operators.dark_state import run_pytest
+
+    (tmp_path / "code.py").write_text("raise RuntimeError('repo code.py imported during pytest startup')\n")
+    (tmp_path / "sample_mod.py").write_text("VALUE = 42\n")
+    (tmp_path / "test_sample_mod.py").write_text(
+        "from sample_mod import VALUE\ndef test_value():\n    assert VALUE == 42\n"
+    )
+    result = run_pytest(tmp_path, timeout=30)
+    assert result["passed"] is True, result
+
+
+@pytest.mark.parametrize("version,safe", [((3, 10), False), ((3, 11), True), ((3, 13), True)])
+def test_pytest_gate_safe_startup_flags(tmp_path, monkeypatch, version, safe):
+    import early_agi.operators.dark_state as module
+
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(module.sys, "version_info", version)
+    monkeypatch.setattr(module.subprocess, "run", run)
+    assert module.run_pytest(tmp_path)["passed"]
+    command = calls[0]
+    assert ("-P" in command) is safe
+    if safe:
+        assert command.index("-P") < command.index("-m")
+    assert "no:debugging" in command

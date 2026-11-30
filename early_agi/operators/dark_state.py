@@ -227,7 +227,22 @@ def run_pytest(
     *,
     timeout: float = 180.0,
 ) -> dict[str, Any]:
-    command = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", *paths]
+    # Do not prepend an untrusted cwd while importing pytest itself. Its normal
+    # collection import mode still exposes target modules to collected tests.
+    safe_path = ["-P"] if sys.version_info >= (3, 11) else []
+    command = [
+        sys.executable,
+        *safe_path,
+        "-m",
+        "pytest",
+        "-q",
+        "--tb=short",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "no:debugging",
+        *paths,
+    ]
     try:
         completed = subprocess.run(
             command,

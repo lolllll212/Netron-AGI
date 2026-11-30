@@ -36,12 +36,18 @@ dependencies = ["numpy>=1.24"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "ruff==0.17.6"]
+mcp = ["mcp>=2.0"]
+a2a = ["a2a-sdk[http-server]>=1.3.1", "httpx>=0.28"]
+bridge = ["mcp>=2.0", "a2a-sdk[http-server]>=1.3.1", "httpx>=0.28"]
 verify = ["z3-solver>=4.12"]
 # Optional adapter only. The bundled `thrml` backend seams use pure Python/NumPy.
 thrml = ["thrml>=0.1.4"]
 
 [project.scripts]
-early-agi = "early_agi.demo:main"
+early-agi = "early_agi.cli:main"
+early-agi-consolidate = "early_agi.core.consolidator:main"
+early-agi-mcp = "early_agi.mcp.cli:main"
+early-agi-a2a = "early_agi.a2a.cli:main"
 early-agi-bench = "early_agi.bench.cli:main"
 gauge = "early_agi.gauge.cli:main"
 early-agi-gauge = "early_agi.gauge.cli:main"
