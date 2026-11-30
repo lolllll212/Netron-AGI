@@ -842,79 +842,16 @@ def hard_stall_fixtures() -> tuple[BugFixture, ...]:
     return tuple(result)
 
 
-def _perturbed_edge_tests(fixture):
-    """Extra held-out values retain the same invariants, not the same examples."""
-    if fixture.id == "offbyone_cart":
-        return """from pricing.cart import total
-from pricing.ledger import subtotal
-def test_shifted_edges():
-    items = [{"price": 17, "qty": 3}, {"price": 8, "qty": 2}]
-    assert subtotal([]) == 0
-    assert subtotal(items) == 67
-    assert round(total(items, coupon=0.25), 6) == 50.25
-"""
-    if fixture.id == "token_bucket_clock":
-        return """from ratelimit.clock import Clock
-from ratelimit.limiter import TokenBucket
-def test_shifted_edges():
-    clock = Clock(17)
-    bucket = TokenBucket(rate=1, capacity=3, clock=clock)
-    assert [bucket.allow() for _ in range(4)] == [True, True, True, False]
-    clock.advance(2)
-    assert clock.now() == 19
-    assert [bucket.allow() for _ in range(3)] == [True, True, False]
-"""
-    if fixture.id == "idempotent_worker":
-        return """from jobs.store import Store
-from jobs.worker import process
-def test_shifted_edges():
-    store = Store()
-    job = {"key": "p2-new-key", "value": 17}
-    assert process(dict(job), store) == 34
-    assert process(dict(job), store) is None
-"""
-    if fixture.id == "invoice_pipeline":
-        return """from billing.pipeline import charge
-from billing.tax import tax
-def test_shifted_edges():
-    assert round(tax(170, 12), 6) == 20.4
-    assert round(charge([{"price": 17, "qty": 3}, {"price": 8, "qty": 2}], rate=12), 6) == 75.04
-"""
-    if fixture.id == "event_scheduler":
-        return """from scheduler.runner import run
-def test_shifted_edges():
-    jobs = [{"key": "p2-a", "value": 17}, {"key": "p2-a", "value": 19}, {"key": "p2-b", "value": 5}]
-    output, now = run(jobs)
-    assert output == [34, 10]
-    assert now == 3
-"""
-    if fixture.id in {"hard_inventory", "hard_wallet", "hard_quota"}:
-        package = fixture.id.removeprefix("hard_")
-        return f"""import pytest
-from {package}.service import transact
-def test_shifted_edges():
-    assert transact(77, 11, 17) == (49, 28)
-    assert transact(77, 0, 77) == (0, 77)
-    for amount in [-2, 78]:
-        with pytest.raises(ValueError):
-            transact(77, 0, amount)
-"""
-    return ""
-
-
 def perturb_fixture(fixture: BugFixture) -> BugFixture:
-    """Deterministic alpha-renaming and value-preserving integer coordinates.
+    """Alpha-rename the same repair/test contract without added prompt advice.
 
-    Transform tests and every candidate identically; never alter the default
-    fixture pack. Literal n becomes (n + 17) - 17: boundary values remain the
-    same while their written coordinates differ. Additional held-out test values
-    shift actual numeric boundaries while preserving each task's invariants.
+    Keep original literal values, assertions and test count. The v1 arithmetic
+    encodings and asymmetric extra edge tests are intentionally not carried on.
     """
     import ast
     from dataclasses import replace
 
-    edge_tests = _perturbed_edge_tests(fixture)
-    files = fixture.files + ((("tests/test_p2_edges.py", edge_tests),) if edge_tests else ())
+    files = fixture.files
     trees = [ast.parse(source) for path, source in files if path.endswith(".py")]
     names = {
         node.name
@@ -971,20 +908,13 @@ def perturb_fixture(fixture: BugFixture) -> BugFixture:
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
-        def visit_Constant(self, node):
-            if type(node.value) is int:
-                return ast.copy_location(
-                    ast.BinOp(left=ast.Constant(node.value + 17), op=ast.Sub(), right=ast.Constant(17)), node
-                )
-            return node
-
     def transform(source):
         return ast.unparse(ast.fix_missing_locations(Perturb().visit(ast.parse(source)))) + "\n"
 
     return replace(
         fixture,
         id=fixture.id + "__perturbed",
-        task=fixture.task + " Repair the alpha-renamed variant; preserve its written integer coordinates.",
+        task=fixture.task,
         files=tuple((path, transform(source) if path.endswith(".py") else source) for path, source in files),
         candidates=tuple(
             replace(

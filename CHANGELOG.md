@@ -13,8 +13,14 @@ All notable changes to this project are documented here. The format follows
 - Persist live branch edits/receipts in WAL ColdSink with winner/pruned MERA
   lineage and closed leases. Filter branch constraints; correct reflex governance
   probe flags without changing the offline cost model.
-- Add explicit exact vs perturbed Pass 2 modes, deterministic renamed fixtures
-  and held-out edge values, plus audited structural-guidance exposure. No causal
+- Add explicit exact vs perturbed Pass 2 modes and audited structural-guidance
+  exposure; `alpha_equivalent_v2` retains original task wording and test/literal
+  contracts without v1 arithmetic wrappers or asymmetric added tests.
+- Replace saturated live signatures with normalized name-free production AST
+  shapes. Expose genuine structural ties instead of selecting arbitrary module
+  guidance. Default offline signature/scoring behavior remains unchanged.
+- Add first/second/overall solve rates and normalize lineage/memory file stems.
+  Legacy first-pass `solve_rate` remains backward compatible. No causal
   transfer or new live-model performance claim is made from offline tests.
 
 

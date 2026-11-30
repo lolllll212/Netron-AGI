@@ -29,7 +29,7 @@ from ..memory.reflex import ReflexLibrary
 from .escalation import DeepTierStallTracker, StallTracker
 from .fixtures import builtin_fixtures, hard_stall_fixtures, perturb_fixture, tangled_fixtures
 from .gates import apply_edits
-from .live_memory import archive_race, structural_signature
+from .live_memory import archive_race, mera_path, structural_signature
 from .live_monitor import LiveMonitor, checkpoint, stderr_progress
 from .metrics import LIVE_SCORING, live_efficiency_summary, live_rollbacks_avoided, score_live_task
 from .records import ArmState, AttemptExecution
@@ -172,9 +172,9 @@ class LiveArm(ABBenchmark):
             # Arm-isolated, durable memory: no cross-arm/cross-evaluation leakage.
             self.reflex_graph.close()
             self.sink.close()
-            self.memory_path = str(lineage_path) + f".{mode}.{uuid.uuid4().hex}.memory.sqlite3"
+            self.memory_path = str(Path(lineage_path).with_suffix("")) + f".{mode}.{uuid.uuid4().hex}.sqlite3"
             self.sink = ColdSink(self.memory_path)
-            self.reflex_graph = MeraGraph(self.sink, self.memory_path + ".mera.sqlite3", backend=self.backend)
+            self.reflex_graph = MeraGraph(self.sink, mera_path(self.memory_path), backend=self.backend)
             self.reflexes = ReflexLibrary(self.reflex_graph)
         else:
             self.memory_path = None
@@ -198,11 +198,15 @@ class LiveArm(ABBenchmark):
         self._sequential_only = False
         self.tiers = DeepTierStallTracker()
         signature = structural_signature(self.reflex_graph, kwargs["root"])
-        self.guidance = (
-            self.reflex_graph.best_analogy(signature)
+        self.guidance_matches = (
+            self.reflex_graph.rank_analogies(signature)
             if self.mode != "baseline" and not kwargs["first_seen"]
-            else None
+            else []
         )
+        best = self.guidance_matches[0] if self.guidance_matches else None
+        tied = [match for match in self.guidance_matches if best.similarity - match.similarity <= 1e-6]
+        self.guidance_ambiguous = len(tied) > 1
+        self.guidance = best if not self.guidance_ambiguous else None
         self.guidance_used = False
         self.verified_modules = ()
         try:
@@ -214,7 +218,7 @@ class LiveArm(ABBenchmark):
                     f"A verified repair required joint changes in {len(self.verified_modules)} modules "
                     f"({', '.join(self.verified_modules)}). Trace authoritative state and projections together; "
                     "re-derive renamed symbols and boundary values, then verify all gates.",
-                    {"source_fixture": kwargs["fixture"].id},
+                    {"source_fixture": kwargs["fixture"].id, "signature_encoder": "live_ast_shape_v2"},
                 )
             return task
         finally:
@@ -430,6 +434,8 @@ class LiveArm(ABBenchmark):
                 attempt["pruned_branches"] = race["pruned_branches"]
         detail = score_live_task(detail)
         detail["structural_guidance"] = self.guidance.as_dict() if self.guidance_used else None
+        detail["structural_guidance_ambiguous"] = self.guidance_ambiguous
+        detail["structural_guidance_candidates"] = [m.as_dict() for m in self.guidance_matches]
         return detail
 
 
@@ -481,7 +487,7 @@ def run_live_evaluation(
     report = {
         "schema_version": 3,
         "evaluation_policy": "deep_sequential_then_stall_race_v1",
-        "perturbation_version": "alpha_numeric_edges_v1" if pass2_mode == "perturbed" else None,
+        "perturbation_version": "alpha_equivalent_v2" if pass2_mode == "perturbed" else None,
         "scoring": LIVE_SCORING,
         "offline": False,
         "status": "running",
@@ -523,9 +529,7 @@ def run_live_evaluation(
             "planned_tasks": len(pack) * passes,
             "races": benchmark.races,
             "memory_sink_path": benchmark.memory_path,
-            "memory_mera_path": str(benchmark.memory_path) + ".mera.sqlite3"
-            if benchmark.memory_path
-            else None,
+            "memory_mera_path": str(mera_path(benchmark.memory_path)) if benchmark.memory_path else None,
             "solve_rate": sum(r["success"] for r in first) / max(1, len(first)),
             **live_efficiency_summary(records),
             "rollbacks": benchmark.rollback_events,

@@ -237,9 +237,16 @@ there is no weak-model race branch. Two weak + two deep failures leave room for
 a two-candidate race only at `k >= 6`; use equal budgets across arms.
 
 `--pass2-mode exact` retains repeat replay (default). `--pass2-mode perturbed`
-uses deterministic alpha-renaming, integer-coordinate changes and additional
-held-out edge inputs. The ledger labels cold start, exact replay and perturbed
+uses `alpha_equivalent_v2`: deterministic alpha-renaming without arithmetic
+wrappers, additional prompt advice or asymmetric tests. The ledger labels cold start, exact replay and perturbed
 transfer trials separately and records actual structural-guidance exposure,
 without claiming causal analogical transfer. `--lineage-path` selects WAL race
 receipts and MERA lineage; arm-isolated memory sidecars are reported as well.
 See [policy, audit artifacts, scientific limits and dogfooding](../../docs/v0.5.0-phase1.md).
+
+Live structural retrieval now uses name-free production AST shapes, not the
+saturated broad SVD/count vector. Indistinguishable hard-fixture families are
+reported as ambiguous and do not inject an arbitrarily selected module hint.
+Explicit `first_pass_solve_rate`, `second_pass_solve_rate` and
+`overall_solve_rate` supplement legacy first-pass `solve_rate`. Memory paths
+strip the base SQLite suffix before adding arm/run IDs and `.mera.sqlite3`.
