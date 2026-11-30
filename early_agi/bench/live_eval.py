@@ -106,6 +106,8 @@ class BudgetRouter:
                 reply = client.propose(clean)
             self.monitor.success()
             self.monitor.emit("grading_start", tokens=reply.tokens)
+            if reply.raw.get("candidate_schema_error"):
+                self.monitor.emit("candidate_schema_rejected", reason=reply.raw["candidate_schema_error"])
             return reply
         except BaseException as exc:
             failure = exc

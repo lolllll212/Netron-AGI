@@ -318,3 +318,53 @@ def test_lineage_memory_paths_have_one_sqlite_suffix(tmp_path):
     assert arm["memory_mera_path"] == str(mera_path(arm["memory_sink_path"]))
     assert ".sqlite3." not in arm["memory_mera_path"]
     assert Path(arm["memory_mera_path"]).is_file()
+
+
+@pytest.mark.parametrize("malformed", [{"edits": [{}]}, {"rationale": "no edits"}])
+def test_schema_rejection_keeps_usage_and_escalates_on_third_turn(tmp_path, malformed):
+    fixture = evaluation_pack()[-1]
+    calls = []
+
+    def http(req, **kwargs):
+        payload = json.loads(req.data)
+        calls.append(payload["model"])
+        # Each arm gets a test failure, a malformed weak candidate, then a deep fix.
+        if len(calls) % 3 == 2:
+            return io.BytesIO(
+                json.dumps(
+                    {
+                        "choices": [{"message": {"content": json.dumps(malformed)}}],
+                        "usage": {"prompt_tokens": 123, "completion_tokens": 45},
+                    }
+                ).encode()
+            )
+        return reply(fixture.fix_candidate if payload["model"] == "deep" else fixture.candidates[0])
+
+    with patch("urllib.request.urlopen", side_effect=http), patch("time.sleep"):
+        report = run_live_evaluation(
+            endpoint="https://mock/v1",
+            api_key="mock",
+            model="weak",
+            deep_model="deep",
+            fixtures=[fixture],
+            arms=["baseline", "netron_plastic", "netron_race"],
+            passes=1,
+            k=3,
+            lineage_path=tmp_path / "lineage.sqlite3",
+        )
+    # Baseline intentionally stays weak; both adaptive arms must escalate.
+    assert calls == ["weak", "weak", "weak"] + ["weak", "weak", "deep"] * 2
+    assert report["valid_comparison"] is True
+    assert report["errors"] == []
+    for name, arm in report["arms"].items():
+        assert arm["provider_usage_complete"] is True
+        assert arm["unknown_usage_token_upper_bound"] == 0
+        assert arm["tokens"] == 568
+        rejected = arm["tasks"][0]["attempts"][1]
+        assert rejected["candidate"] == "candidate_schema_rejected"
+        assert rejected["tokens"] == 168
+        assert rejected["prompt_tokens"] == 123
+        assert rejected["completion_tokens"] == 45
+        assert not rejected["passed"] and not rejected["error"]
+        if name != "baseline":
+            assert arm["tasks"][0]["success"] is True

@@ -149,7 +149,14 @@ class OpenAICompatiblePatchRouter:
             with self._telemetry_lock:
                 self.rate_limit_retries += client.rate_limit_retries
                 self.requests_sent += client.requests_sent
-        edits = _edits_from_payload(data, request.allowed_paths)
+        # A successful provider call can still propose an invalid candidate.
+        # Keep its usage and distinguish rejection from transport/harness errors.
+        schema_error = None
+        try:
+            edits = _edits_from_payload(data, request.allowed_paths)
+        except ValueError as exc:
+            edits = ()
+            schema_error = str(exc)
         usage = dict(reply.usage)
         prompt_tokens = _nonnegative_int(usage.get("prompt_tokens"))
         completion_tokens = _nonnegative_int(usage.get("completion_tokens"))
@@ -168,6 +175,7 @@ class OpenAICompatiblePatchRouter:
             raw={
                 "model": reply.model,
                 "usage": usage,
+                "candidate_schema_error": schema_error,
                 "uncertain_usage_attempts": client.uncertain_usage_attempts,
                 "offline": False,
             },
@@ -181,7 +189,9 @@ def _edits_from_payload(data: Any, allowed_paths: Sequence[str]) -> tuple[FileEd
     for item in data["edits"]:
         if not isinstance(item, Mapping) or "path" not in item or "content" not in item:
             raise ValueError("each live edit needs path and content")
-        edits.append(FileEdit(str(item["path"]), str(item["content"])))
+        if not isinstance(item["path"], str) or not isinstance(item["content"], str):
+            raise ValueError("edit path and content must be strings")
+        edits.append(FileEdit(item["path"], item["content"]))
     return validated_edits(edits, allowed_paths)
 
 
