@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows
   C99 SHA-256 and CRLF-normalization kernel. ColdSink digests and coupling
   discovery dispatch through `early_agi._native`, with byte-identical pure-Python
   fallbacks and differential parity/timing tests.
+- Harden native walking against symlinks, Windows junction loops, and unreadable
+  file diagnostics; add binary/mixed-line-ending, import-scanning, and
+  native-vs-fallback coupling regressions. CI builds and tests the extension on
+  Linux and Windows across Python 3.10/3.13 while the main matrix locks fallback.
 
 ### v0.5.0 Track 2
 

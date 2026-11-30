@@ -71,6 +71,22 @@ fn relative_posix(path: &Path, root: &Path) -> String {
         .join("/")
 }
 
+fn is_reparse_directory(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        return fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 fn is_ignored(relative: &Path, ignore_components: &[String], ignore_prefixes: &[String]) -> bool {
     let posix = relative
         .components()
@@ -86,6 +102,15 @@ fn is_ignored(relative: &Path, ignore_components: &[String], ignore_prefixes: &[
     ignore_prefixes
         .iter()
         .any(|ignored| posix == *ignored || posix.starts_with(&format!("{ignored}/")))
+}
+
+fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read {}: {error}", path.display()),
+        )
+    })
 }
 
 fn collect_files(root: &Path, ignore_dirs: &[String]) -> io::Result<Vec<(PathBuf, String)>> {
@@ -107,12 +132,16 @@ fn collect_files(root: &Path, ignore_dirs: &[String]) -> io::Result<Vec<(PathBuf
         ));
     }
 
+    // Symlinks (including broken links and loops) are never followed or hashed.
     let walker = WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|entry| {
             if entry.depth() == 0 || !entry.file_type().is_dir() {
                 return true;
+            }
+            if is_reparse_directory(entry.path()) {
+                return false;
             }
             let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
             !is_ignored(relative, &ignore_components, &ignore_prefixes)
@@ -141,7 +170,7 @@ fn hash_workspace_files_impl(
     let mut hashed: Vec<(String, String, u64)> = files
         .par_iter()
         .map(|(path, relative)| {
-            let raw = fs::read(path)?;
+            let raw = read_file(path)?;
             let canonical = canonicalize_bytes(&raw);
             Ok((
                 relative.clone(),
@@ -433,7 +462,7 @@ fn scan_python_imports_impl(
     let scanned: Vec<(String, Vec<String>)> = files
         .par_iter()
         .map(|(path, relative)| {
-            let bytes = fs::read(path)?;
+            let bytes = read_file(path)?;
             let source = String::from_utf8_lossy(&bytes);
             Ok((relative.clone(), extract_imports(&source)))
         })

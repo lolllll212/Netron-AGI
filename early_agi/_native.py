@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,21 @@ def _relative_posix(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
 
 
+def _is_windows_reparse_point(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        metadata = path.stat(follow_symlinks=False)
+    except OSError:
+        return False
+    attributes = getattr(metadata, "st_file_attributes", 0)
+    return bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _is_link_like_directory(path: Path) -> bool:
+    return path.is_symlink() or _is_windows_reparse_point(path)
+
+
 def _walk_files(root: Path, ignore_dirs: Iterable[str]) -> list[tuple[Path, str]]:
     root = Path(root)
     if not root.is_dir():
@@ -84,7 +100,7 @@ def _walk_files(root: Path, ignore_dirs: Iterable[str]) -> list[tuple[Path, str]
             candidate = current / name
             if _is_ignored(relative_dir / name, components, prefixes):
                 continue
-            if candidate.is_symlink():
+            if _is_link_like_directory(candidate):
                 continue
             kept.append(name)
         dirs[:] = sorted(kept)

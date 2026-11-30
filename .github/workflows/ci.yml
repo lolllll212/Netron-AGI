@@ -26,6 +26,8 @@ jobs:
           cache: pip
       - name: Install
         run: python -m pip install -e ".[dev]"
+      - name: Verify pure-Python fallback
+        run: python -c "from early_agi._native import NATIVE_AVAILABLE; assert not NATIVE_AVAILABLE"
       - name: Tests
         run: python -m pytest
       - name: Demo (offline, no API key)
@@ -55,6 +57,37 @@ jobs:
           python -m early_agi.gauge check examples/netron_plastic.gauge --compact --no-dotenv
           python -m early_agi.gauge run examples/netron_plastic.gauge --root . --compact --no-dotenv --output gauge-plastic-run.json
           python -c 'import json; d=json.load(open("gauge-plastic-run.json", encoding="utf-8")); assert d["ok"], d["violations"]; assert d["plasticity"]["enabled"], d; assert d["plasticity"]["probe"]["results"], d'
+
+  native:
+    name: native / py${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Install Python package and maturin
+        run: python -m pip install -e ".[dev]" maturin
+      - name: Rust formatting
+        run: cargo fmt --manifest-path native/netron_native/Cargo.toml -- --check
+      - name: Build native extension
+        run: maturin build --release --manifest-path native/netron_native/Cargo.toml --out native-dist
+      - name: Install native extension
+        run: python -c "import glob, subprocess, sys; subprocess.check_call([sys.executable, '-m', 'pip', 'install', *glob.glob('native-dist/*.whl')])"
+      - name: Verify native dispatch
+        run: python -c "from early_agi._native import NATIVE_AVAILABLE; assert NATIVE_AVAILABLE"
+      - name: Native parity and wiring tests
+        run: python -m pytest tests/test_native_parity.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
 
   race-hardening:
     name: WAL and worktree hardening / ${{ matrix.os }}
