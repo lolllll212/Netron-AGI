@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### v0.5.0 Phase 1
+
+- Live race arms escalate sequentially before racing; separate deep-tier stall
+  evidence gates two distinct deep-only candidate strategies within shared caps.
+- Persist live branch edits/receipts in WAL ColdSink with winner/pruned MERA
+  lineage and closed leases. Filter branch constraints; correct reflex governance
+  probe flags without changing the offline cost model.
+- Add explicit exact vs perturbed Pass 2 modes, deterministic renamed fixtures
+  and held-out edge values, plus audited structural-guidance exposure. No causal
+  transfer or new live-model performance claim is made from offline tests.
+
+
 ## [0.4.0] — 2026-11-26
 
 ### Fixed

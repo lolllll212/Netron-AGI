@@ -618,3 +618,25 @@ def run_branch_race(
 def race_fixture_spec(fixture: RaceFixtureSpec | Any) -> RaceFixtureSpec:
     """Coerce a benchmark fixture into its picklable race mirror."""
     return fixture if isinstance(fixture, RaceFixtureSpec) else RaceFixtureSpec.from_fixture(fixture)
+
+
+def run_live_branch_race(candidate, *, branch_count, max_workers=2, on_unavailable):
+    """Bounded coordinator-local live workers; no client crosses a process.
+
+    Callers must supply explicit stall evidence and remaining candidate budget.
+    Each candidate owns its isolated workspace; join all workers before return.
+    The offline process racer and its default policies remain unchanged.
+    """
+    from ...llm.client import LLMUnavailable
+
+    if branch_count != 2 or not 1 <= max_workers <= 2:
+        raise ValueError("live races require two candidates and one or two workers")
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [pool.submit(candidate, index) for index in range(branch_count)]
+        results = []
+        for future in futures:
+            try:
+                results.append(future.result())
+            except (LLMUnavailable, TimeoutError) as exc:
+                results.append(on_unavailable(exc))
+        return results

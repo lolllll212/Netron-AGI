@@ -31,6 +31,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--token-budget", type=int, default=200000)
     parser.add_argument("--smoke", action="store_true", help="one task, one pass, baseline only, k=1")
     parser.add_argument("--task-limit", type=int)
+    parser.add_argument("--pass2-mode", choices=["exact", "perturbed"], default="exact")
+    parser.add_argument("--lineage-path", type=Path)
     parser.add_argument("--passes", type=int, choices=[1, 2], default=2)
     parser.add_argument(
         "--arms",
@@ -146,6 +148,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=args.timeout,
             task_limit=1 if args.smoke else args.task_limit,
             passes=1 if args.smoke else args.passes,
+            pass2_mode=args.pass2_mode,
+            lineage_path=args.lineage_path,
             arms=["baseline"] if args.smoke else args.arms,
             request_retries=args.request_retries,
             transport_failure_limit=args.transport_failure_limit,
@@ -154,6 +158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _write(_dump(report, compact=args.compact), args.output)
         return 0 if report["status"] == "completed" else 130 if report["status"] == "interrupted" else 1
+    if args.pass2_mode != "exact" or args.lineage_path is not None:
+        parser.error("--pass2-mode perturbed and --lineage-path require --live-eval")
     if args.verify_models:
         parser.error("--verify-models requires --live-eval")
     if args.router == "openai" and not args.allow_live:

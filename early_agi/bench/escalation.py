@@ -17,3 +17,21 @@ class StallTracker:
         self.previous = signature
         self.recall_streak = self.recall_streak + 1 if repeated_failure or explicit_stall else 0
         return self.recall_streak >= 1
+
+
+class DeepTierStallTracker:
+    """Task-local tier latch; weak failure evidence never counts as deep stall."""
+
+    def __init__(self):
+        self.weak = StallTracker()
+        self.deep = StallTracker()
+        self.escalated = False
+
+    def observe(self, record, *, deep):
+        if deep:
+            previous = self.deep.previous
+            stalled = self.deep.observe(record)
+            return previous is not None and stalled
+        if self.weak.observe(record):
+            self.escalated = True
+        return False

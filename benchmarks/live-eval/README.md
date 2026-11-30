@@ -228,3 +228,18 @@ identical task plans. It is `null` for aborted, interrupted, budget-limited or
 mismatched arms; partial execution is not credited as savings. Offline rescoring
 also applies this guard to historical ledgers, without reconstructing unknown
 usage or changing the original file.
+
+## Unreleased v0.5.0 Phase 1
+
+Adaptive live arms now escalate **sequentially** to the deep model after weak
+stalls. Only repeated deep-tier stalls can launch two distinct deep strategies;
+there is no weak-model race branch. Two weak + two deep failures leave room for
+a two-candidate race only at `k >= 6`; use equal budgets across arms.
+
+`--pass2-mode exact` retains repeat replay (default). `--pass2-mode perturbed`
+uses deterministic alpha-renaming, integer-coordinate changes and additional
+held-out edge inputs. The ledger labels cold start, exact replay and perturbed
+transfer trials separately and records actual structural-guidance exposure,
+without claiming causal analogical transfer. `--lineage-path` selects WAL race
+receipts and MERA lineage; arm-isolated memory sidecars are reported as well.
+See [policy, audit artifacts, scientific limits and dogfooding](../../docs/v0.5.0-phase1.md).

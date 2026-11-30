@@ -322,6 +322,8 @@ def score_live_task(task: Mapping[str, Any]) -> dict[str, Any]:
                 key: attempt.get(key)
                 for key in ("eta_cog", "verified_drop_bits", "directive", "preflight_probe")
             }
+        if attempt.get("reflex"):
+            attempt["governance"]["preflight_probe"] = False
         attempt["constraints"] = list(
             dict.fromkeys(str(c).strip() for c in attempt.get("constraints", []) if str(c).strip())
         )
