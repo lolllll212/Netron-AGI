@@ -15,6 +15,7 @@ build/
 dist/
 *.egg-info/
 .build_check/
+native/netron_native/target/
 
 # Explicit ecosystem bridge state (never source artifacts)
 .netron/

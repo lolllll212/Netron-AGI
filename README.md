@@ -108,6 +108,7 @@ early_agi/
 
 benchmarks/structural-cleanup/ # pre/post-refactor A/B parity lock
 examples/netron_solve.gauge  # canonical Gauge program
+native/netron_native/        # optional PyO3/rayon + C99 acceleration crate
 docs/architecture-boundaries.md # ColdSink / coupling / THRML contracts
 docs/gauge.md                # language, VM, safety, and mapping documentation
 docs/benchmark.md            # offline/live A/B repair benchmark guide
@@ -122,6 +123,15 @@ python -m pip install -e .             # runtime: numpy only
 python -m pip install -e ".[dev]"      # + pytest and pinned ruff
 python -m pip install -e ".[verify]"   # + z3-solver for the SMT gate
 python -m pip install -e ".[thrml]"    # optional JAX/THRML adapter environment
+```
+
+The workspace hashing and Python-import scanning hot paths optionally use the
+`netron_native` extension (PyO3 + rayon with a C99 SHA-256/CRLF kernel). Build it
+in an active virtual environment; without it the same APIs fall back to pure
+Python byte-for-byte:
+
+```bash
+maturin develop --release -m native/netron_native/Cargo.toml
 ```
 
 ## Run Gauge

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Native acceleration
+
+- Add the optional `netron_native` PyO3/rayon extension backed by a standalone
+  C99 SHA-256 and CRLF-normalization kernel. ColdSink digests and coupling
+  discovery dispatch through `early_agi._native`, with byte-identical pure-Python
+  fallbacks and differential parity/timing tests.
+
 ### v0.5.0 Track 2
 
 - Split live evaluation and deterministic fixture packs behind compatible façades.

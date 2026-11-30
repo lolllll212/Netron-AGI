@@ -9,7 +9,6 @@ WAL readers never hit SQLITE_BUSY_SNAPSHOT when upgrading to a writer.
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import os
 import sqlite3
@@ -21,6 +20,8 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .. import _native
 
 __all__ = ["ColdSink", "SinkError", "SinkRecord", "SinkScope", "canonical_json"]
 
@@ -191,7 +192,7 @@ def canonical_json(payload: Mapping[str, Any] | Any) -> str:
 
 def _digest(scale: int, kind: str, raw: str) -> str:
     """Hash immutable content only; parent/eta/scope are provenance metadata."""
-    return hashlib.sha256(f"{scale}\x1f{kind}\x1f{raw}".encode()).hexdigest()
+    return _native.sha256_hex(f"{scale}\x1f{kind}\x1f{raw}".encode())
 
 
 @dataclass(frozen=True)
@@ -650,9 +651,7 @@ class ColdSink:
         expires = now + max(0.1, float(ttl_s))
         lease = (
             lease_id
-            or hashlib.sha256(
-                f"{run}\x1f{parent}\x1f{branch}\x1f{now}\x1f{os.getpid()}".encode()
-            ).hexdigest()[:24]
+            or _native.sha256_hex(f"{run}\x1f{parent}\x1f{branch}\x1f{now}\x1f{os.getpid()}".encode())[:24]
         )
         pid = int(worker_pid if worker_pid is not None else os.getpid())
         error: str | None = None

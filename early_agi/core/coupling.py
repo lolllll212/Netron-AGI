@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import _native
 from .entropy_sensor import EntanglementReport, entanglement_report, matrix_fingerprint
 
 __all__ = ["CallRef", "Constraint", "CouplingMatrix", "ModuleInfo", "RepoGraph", "RepoScanner"]
@@ -186,6 +187,23 @@ class RepoScanner:
     def _scan_files(self) -> tuple[list[Path], bool]:
         found: list[Path] = []
         truncated = False
+        # The native scanner walks and reads the tree in parallel; the AST pass
+        # below remains authoritative for aliases and the qualified call graph.
+        if _native.NATIVE_AVAILABLE:
+            try:
+                scanned = _native.scan_python_imports(self.root, sorted(IGNORED_DIRS))
+            except (OSError, RuntimeError, ValueError):
+                scanned = None
+            if scanned is not None:
+                for relative in scanned:
+                    path = self.root / relative
+                    if not path.is_file():
+                        continue
+                    if len(found) >= self.max_files:
+                        truncated = True
+                        break
+                    found.append(path)
+                return found, truncated
         for path in sorted(self.root.rglob("*.py")):
             relative = path.relative_to(self.root)
             if set(relative.parts) & IGNORED_DIRS:

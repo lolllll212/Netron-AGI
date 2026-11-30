@@ -1,0 +1,17 @@
+[package]
+name = "netron_native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "netron_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24.2", features = ["extension-module", "abi3-py310"] }
+rayon = "1.12"
+walkdir = "2.5"
+
+[build-dependencies]
+cc = "1.11"
