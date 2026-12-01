@@ -332,3 +332,103 @@ def test_opt_in_timing_comparison_on_repository() -> None:
     assert native_elapsed <= python_elapsed * 4.0 + 0.5, (
         f"native hash took {native_elapsed:.3f}s vs fallback {python_elapsed:.3f}s"
     )
+
+
+@pytest.mark.parametrize("shape", [(0, 3), (3, 0), (1, 1), (9, 4), (4, 9), (16, 16)])
+@pytest.mark.parametrize("kind", ["random", "zero", "rank_one", "ill_conditioned"])
+def test_svd_factors_reconstruction_and_subspaces(shape, kind):
+    import numpy as np
+
+    rng = np.random.default_rng(42)
+    a = rng.normal(size=shape)
+    if kind == "zero":
+        a *= 0
+    elif kind == "rank_one":
+        a = np.outer(rng.normal(size=shape[0]), rng.normal(size=shape[1]))
+    elif kind == "ill_conditioned":
+        a = np.zeros(shape)
+        for i in range(min(shape)):
+            a[i, i] = 10.0 ** (-i * 3)
+    for chi in (1, max(1, min(shape)), 100):
+        u, s, vt, error = _native.svd_truncate(a, chi)
+        rank = min(*shape, chi)
+        expected = np.linalg.svd(a, full_matrices=False)
+        np.testing.assert_allclose(s, expected[1][:rank], atol=1e-12, rtol=1e-9)
+        np.testing.assert_allclose(u.T @ u, np.eye(rank), atol=1e-10)
+        np.testing.assert_allclose(vt @ vt.T, np.eye(rank), atol=1e-10)
+        if rank == min(shape):
+            np.testing.assert_allclose((u * s) @ vt, a, atol=1e-10)
+        total = float(np.sum(a * a))
+        residual = float(np.sum((a - (u * s) @ vt) ** 2))
+        assert error == pytest.approx(residual / total if total else 0, abs=1e-10)
+
+
+def test_svd_forced_fallback_and_failure_recovery(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    a = np.random.default_rng(17).normal(size=(9, 5))
+    expected = np.linalg.svd(a, full_matrices=False)
+    monkeypatch.setattr(_native, "NATIVE_AVAILABLE", False)
+    for actual, wanted in zip(_native.thin_svd(a), expected, strict=True):
+        np.testing.assert_array_equal(actual, wanted)
+
+    def fail(*args):
+        raise RuntimeError("did not converge")
+
+    monkeypatch.setattr(_native, "NATIVE_AVAILABLE", True)
+    monkeypatch.setattr(_native, "_native_impl", SimpleNamespace(svd_truncate=fail))
+    u, s, v, _ = _native.svd_truncate(a, 3)
+    np.testing.assert_array_equal(s, expected[1][:3])
+    np.testing.assert_allclose((u * s) @ v, (expected[0][:, :3] * expected[1][:3]) @ expected[2][:3])
+
+
+@pytest.mark.parametrize("chi", [0, -1, True, 1.5])
+def test_svd_rejects_invalid_rank(chi):
+    with pytest.raises(ValueError):
+        _native.svd_truncate([[1]], chi)
+
+
+@NATIVE_ONLY
+def test_svd_real_native_dispatch_and_backend_scores(monkeypatch):
+    import numpy as np
+
+    from early_agi.backends.bounded_chi import BoundedChiBackend
+
+    if not hasattr(_native._native_impl, "svd_truncate"):
+        pytest.skip("Phase 1 extension")
+    backend = BoundedChiBackend()
+    a = np.random.default_rng(21).normal(size=(24, 14))
+    original = _native._native_impl.svd_truncate
+    calls = []
+
+    def tracked(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(_native._native_impl, "svd_truncate", tracked)
+    native = backend.factorize(a, chi_max=4)
+    report = backend.measure_entanglement(a, chi_max=4)
+    assert calls
+    monkeypatch.setattr(_native, "NATIVE_AVAILABLE", False)
+    reference = backend.factorize(a, chi_max=4)
+    expected = backend.measure_entanglement(a, chi_max=4)
+    np.testing.assert_allclose(native.S, reference.S, atol=1e-10)
+    np.testing.assert_allclose(
+        (native.U * native.S) @ native.Vh, (reference.U * reference.S) @ reference.Vh, atol=1e-10
+    )
+    assert report.is_volume_law == expected.is_volume_law
+    assert report.effective_rank == expected.effective_rank
+    assert report.spectral_entropy_bits == pytest.approx(expected.spectral_entropy_bits, abs=1e-10)
+    assert report.truncation_error == pytest.approx(expected.truncation_error, abs=1e-10)
+
+
+@NATIVE_ONLY
+def test_svd_direct_bridge_validation():
+    if not hasattr(_native._native_impl, "svd_truncate"):
+        pytest.skip("Phase 1 extension")
+    call = _native._native_impl.svd_truncate
+    for args in [([1.0], 2, 2, 1), ([float("nan")], 1, 1, 1), ([float("inf")], 1, 1, 1), ([1.0], 1, 1, 0)]:
+        with pytest.raises(ValueError):
+            call(*args)

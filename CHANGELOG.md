@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Native Phase 2 (projected SVD)
+
+- Add standalone double-precision C99 Jacobi SVD with chi truncation, scaled
+  energy error, rectangular/null-space handling and explicit error statuses.
+- Add owned-buffer/GIL-released PyO3 bridge and automatic NumPy fallback; route
+  only bounded-chi projected SVD calls to preserve randomized sketch semantics.
+- Add standalone sanitizer tests, differential factor/backend tests, and a timing
+  script. No native speedup or bitwise singular-vector equivalence is claimed.
+
+### Real optional THRML sampler and Gauge LSP
+
+- Replace the `ThrmlBackend` sampling alias with lazy, real THRML Ising EBM
+  sampling behind `[thrml]`; use sequential independent singleton updates for
+  general dense graphs, seeded sampling, and explicit unscaled energy reporting.
+  Missing THRML raises an actionable error, never a mislabeled NumPy fallback.
+  Preserve the historical `thrml_informed` name and NumPy relaxation operations.
+- Add dependency-free `early-agi-gauge-lsp` stdio diagnostics using Gauge's parser
+  and checker, full-document sync, UTF-16 spans, and shutdown/exit lifecycle.
+  The server does not execute programs or access document URIs on disk.
+- Validate sampler counts/seeds strictly and reject JAX precision overflow.
+  Recover LSP sessions after invalid JSON/requests, contain parser recursion,
+  bound document storage, and enforce notification/request lifecycle semantics.
+- Harden release transport with strict headers/duplicate-key rejection and short
+  write handling; add help/version and fresh-venv installed-wheel smoke coverage
+  across Linux/Windows Python 3.10/3.13. Expand optional THRML CI to 3.10/3.13.
+- Add real optional sampler integration tests/CI and framed subprocess LSP tests.
+
 ### Native acceleration
 
 - Add the optional `netron_native` PyO3/rayon extension backed by a standalone
