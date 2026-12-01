@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Warm pytest gate workers
 
+- Prewarm pytest builtins and installed plugins once before capturing the trusted
+  baseline. Skip repeat plugin autoload for ordinary jobs, while respecting
+  explicit plugin requests; preserve workspace-module purge and cache isolation.
+
 - Add lazy pipe-connected verification processes with timeout/crash replacement,
   explicit/context-manager/atexit/multiprocessing cleanup, candidate-module purge
   and neutral-cwd restoration before replies. Integrate at the shared pytest gate

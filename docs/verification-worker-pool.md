@@ -32,8 +32,16 @@ candidate stdout/stderr, including fd-level writes, go to temporary files. Only
 the last 4000 characters per stream are returned. Workers disable bytecode writes
 and pytest cacheprovider/debugging, matching the existing test arguments. Each
 run also uses an empty bytecode-cache namespace: disabling bytecode writes alone
-would still allow reading stale pre-existing `.pyc` files. They
-preserve normal pytest plugin discovery rather than silently disabling plugins.
+would still allow reading stale pre-existing `.pyc` files. At startup an empty, isolated collect-only pass resolves lazy pytest builtins
+and installed entry-point plugins before the baseline snapshot. Ordinary tasks
+set `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`, avoiding repeat entry-point discovery;
+installed plugins are warm in memory but their hooks are **not registered** for
+ordinary tasks. Explicit `-p` arguments (including `PYTEST_ADDOPTS`) or
+`PYTEST_PLUGINS` preserve normal task-time plugin loading and the caller's autoload
+setting. Internal `no:cacheprovider`/`no:debugging` switches do not count as explicit
+requests. Workspace-relative environment options are withheld from neutral boot
+and restored for task execution. If verification relies on auto-discovered
+plugins, request them explicitly or select the cold path.
 After a run they restore cwd, environment, argv, path, warning filters and module
 mapping, purge newly imported modules, invalidate import caches and collect cycles.
 The cwd is neutral before replying so it does not pin a sandbox on Windows.

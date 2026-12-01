@@ -248,3 +248,47 @@ def test_blocked_request_write_is_covered_by_timeout(tmp_path, monkeypatch):
         assert proc.poll() is not None
         monkeypatch.delenv("NETRON_LARGE_REQUEST")
         assert pool.run(root)["returncode"] == 0
+
+
+def test_plugins_preloaded_once_but_explicit_request_still_works(tmp_path, monkeypatch):
+    import os
+
+    site = tmp_path / "plugins"
+    site.mkdir()
+    marker = tmp_path / "plugin-hooks.txt"
+    (site / "warm_plugin.py").write_text(
+        "import os\nfrom pathlib import Path\n"
+        "def pytest_configure(config):\n"
+        "    with Path(os.environ['NETRON_PLUGIN_MARKER']).open('a') as f: f.write('x')\n"
+    )
+    info = site / "warm_plugin-0.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: warm_plugin\nVersion: 0.0\n")
+    (info / "entry_points.txt").write_text("[pytest11]\nwarm_plugin = warm_plugin\n")
+    monkeypatch.setenv("PYTHONPATH", str(site) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    monkeypatch.setenv("NETRON_PLUGIN_MARKER", str(marker))
+    monkeypatch.delenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", raising=False)
+    root = workspace(tmp_path / "workspace", 1)
+    (root / "test_warm.py").write_text(
+        "import sys\ndef test_warm():\n    assert 'warm_plugin' in sys.modules\n"
+        "    assert '_pytest.runner' in sys.modules\n    assert 'pluggy' in sys.modules\n"
+    )
+    with VerificationWorkerPool(1) as pool:
+        for _ in range(2):
+            result = pool.run(root)
+            assert result["returncode"] == 0, result
+        assert marker.read_text() == "x", "plugin hooks should run only during boot without explicit -p"
+        result = pool.run(root, ["-p", "warm_plugin"])
+        assert result["returncode"] == 0, result
+        assert marker.read_text() == "xx"
+        assert not list(root.rglob(".pytest_cache"))
+
+
+def test_plugin_autoload_policy_recognizes_external_options():
+    from early_agi.core.race_parts.worker_pool import _explicit_plugins
+
+    assert not _explicit_plugins(["tests/test_cart.py"], {})
+    assert _explicit_plugins(["-p", "plugin"], {})
+    assert _explicit_plugins(["-pplugin"], {})
+    assert _explicit_plugins([], {"PYTEST_ADDOPTS": "-p plugin"})
+    assert _explicit_plugins([], {"PYTEST_PLUGINS": "plugin"})

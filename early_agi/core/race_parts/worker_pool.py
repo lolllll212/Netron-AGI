@@ -14,6 +14,7 @@ import json
 import math
 import os
 import queue
+import shlex
 import signal
 import struct
 import subprocess
@@ -277,6 +278,66 @@ def shared_pool():
         return _default
 
 
+def _explicit_plugins(args, environment):
+    """Internal no:cacheprovider/no:debugging switches do not opt into autoload."""
+    try:
+        options = [*args, *shlex.split(environment.get("PYTEST_ADDOPTS", ""))]
+    except ValueError:
+        return True  # Let pytest report malformed options with normal behavior.
+    return bool(environment.get("PYTEST_PLUGINS")) or any(
+        arg == "-p" or (arg.startswith("-p") and len(arg) > 2) for arg in options
+    )
+
+
+def _preload_pytest(pytest):
+    """Resolve lazy builtins and entry-point plugins once, outside any workspace.
+
+    Full collect-only initialization warms more than importing pytest alone.
+    Never promote imports after candidate execution into the trusted baseline.
+    """
+    with tempfile.TemporaryDirectory(prefix="netron-pytest-boot-") as root, tempfile.TemporaryFile() as log:
+        saved = (os.dup(1), os.dup(2))
+        # Workspace-relative CLI plugins/options must be resolved at task time,
+        # not during neutral-directory startup.
+        options = {
+            key: os.environ.pop(key) for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS") if key in os.environ
+        }
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+            status = int(
+                pytest.main(
+                    [
+                        "--collect-only",
+                        "-q",
+                        "-c",
+                        os.devnull,
+                        "--rootdir",
+                        root,
+                        "--confcutdir",
+                        root,
+                        "-p",
+                        "no:cacheprovider",
+                        "-p",
+                        "no:debugging",
+                        root,
+                    ]
+                )
+            )
+            if status not in (0, 5):
+                raise WorkerFailure("pytest plugin initialization failed")
+        finally:
+            os.environ.update(options)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            os.close(saved[0])
+            os.close(saved[1])
+
+
 def _worker_main():
     # Boot from a neutral cwd before introducing candidate imports.
     import code  # noqa: F401 -- pin stdlib before candidate code.py can shadow it
@@ -287,9 +348,11 @@ def _worker_main():
 
     sys.dont_write_bytecode = True
     protocol = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+    _preload_pytest(pytest)
     baseline_modules = dict(sys.modules)
     baseline_env = dict(os.environ)
     baseline_path = list(sys.path)
+    baseline_importers = dict(sys.path_importer_cache)
     baseline_argv = list(sys.argv)
     baseline_filters = list(warnings.filters)
     baseline_prefix = sys.pycache_prefix
@@ -317,6 +380,8 @@ def _worker_main():
                 os.environ.clear()
                 os.environ.update(request["environment"])
                 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+                if not _explicit_plugins(request["paths"], request["environment"]):
+                    os.environ["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
                 sys.pycache_prefix = bytecode
                 os.chdir(request["root"])
                 sys.path[:] = [*baseline_path, request["root"]]
@@ -356,6 +421,7 @@ def _worker_main():
                 sys.pycache_prefix = baseline_prefix
                 warnings.filters[:] = baseline_filters
                 sys.path_importer_cache.clear()
+                sys.path_importer_cache.update(baseline_importers)
                 importlib.invalidate_caches()
                 gc.collect()
             texts = []
