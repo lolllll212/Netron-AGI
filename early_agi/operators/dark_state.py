@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import re
 import shutil
 import subprocess
@@ -226,6 +227,7 @@ def run_pytest(
     paths: Sequence[str] = (),
     *,
     timeout: float = 180.0,
+    use_worker_pool: bool = True,
 ) -> dict[str, Any]:
     # Do not prepend an untrusted cwd while importing pytest itself. Its normal
     # collection import mode still exposes target modules to collected tests.
@@ -243,14 +245,26 @@ def run_pytest(
         "no:debugging",
         *paths,
     ]
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+    if use_worker_pool and os.environ.get("NETRON_DISABLE_WORKER_POOL") != "1":
+        from ..core.race_parts.worker_pool import shared_pool
+
+        result = shared_pool().run(root, paths, timeout_s=timeout)
+        if result["returncode"] is None:
+            return {**result, "passed": None}
+        completed = subprocess.CompletedProcess(
+            command, result["returncode"], result["stdout"], result["stderr"]
         )
+    else:
+        completed = None
+    try:
+        if completed is None:
+            completed = subprocess.run(
+                command,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
     except subprocess.TimeoutExpired:
         return {
             "returncode": None,
@@ -284,9 +298,10 @@ def pytest_gate(
     bits: float = 4.0,
     targets: Sequence[str] = (),
     timeout: float = 180.0,
+    use_worker_pool: bool = True,
 ) -> DarkStateGate:
     def check(state: Mapping[str, Any]) -> bool | None:
-        result = run_pytest(_root(state), targets, timeout=timeout)
+        result = run_pytest(_root(state), targets, timeout=timeout, use_worker_pool=use_worker_pool)
         if result["passed"] is True:
             return True
         if result["passed"] is False:

@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Warm pytest gate workers
+
+- Add lazy pipe-connected verification processes with timeout/crash replacement,
+  explicit/context-manager/atexit/multiprocessing cleanup, candidate-module purge
+  and neutral-cwd restoration before replies. Integrate at the shared pytest gate
+  used by baseline, Gauge and thread/spawned BranchRacer execution.
+- Preserve tri-state gate schemas and modeled offline costs; retain cold subprocess
+  execution via `NETRON_DISABLE_WORKER_POOL=1` or `use_worker_pool=False`.
+- Harden cancellation, bounded IPC writes, reply validation, startup/close races,
+  closed-default-pool recovery and stale pre-existing bytecode reads.
+- Add real worker isolation/recovery and four-branch/two-worker race regressions,
+  plus a measured cold/warm timing helper. Warm reuse is not a fresh-interpreter
+  security guarantee; see [isolation limits](docs/verification-worker-pool.md).
+
 ### Native Phase 2 (projected SVD)
 
 - Add standalone double-precision C99 Jacobi SVD with chi truncation, scaled

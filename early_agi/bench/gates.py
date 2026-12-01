@@ -241,6 +241,7 @@ def evaluate_baseline_gates(
     targets: Sequence[str],
     *,
     timeout_s: float,
+    use_worker_pool: bool = True,
 ) -> GateReport:
     """Run the same AST + pytest verifier used by the plain retry baseline."""
     base = Path(root)
@@ -258,6 +259,7 @@ def evaluate_baseline_gates(
         bits=4.0,
         targets=tuple(targets),
         timeout=timeout_s,
+        use_worker_pool=use_worker_pool,
     ).evaluate(state)
     results = (syntax, tests)
     verdicts = {result.name: result.verdict for result in results}
