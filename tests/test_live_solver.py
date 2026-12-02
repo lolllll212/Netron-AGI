@@ -1,0 +1,241 @@
+"""Live orchestration tested exclusively with in-memory mocked clients."""
+
+import json
+
+import pytest
+
+from early_agi.core.cold_sink import ColdSink
+from early_agi.llm.client import LLMReply
+from early_agi.llm.router import DualTierRouter
+from early_agi.solve.accounting import Accounting, BudgetError
+from early_agi.solve.live_adapter import LiveAdapter
+from early_agi.solve.memory import SolveMemory
+from early_agi.solve.solver import solve
+
+USAGE = {
+    "prompt_tokens": 20,
+    "completion_tokens": 10,
+    "prompt_tokens_details": {"cached_tokens": 5},
+    "completion_tokens_details": {"reasoning_tokens": 3},
+}
+PRICES = {m: {"input": 2, "cached_input": 1, "output": 4} for m in ("fast", "deep")}
+
+
+class FakeClient:
+    def __init__(self, model, answers, usage=USAGE):
+        self.model, self.answers, self.usage = model, iter(answers), usage
+        self.calls = 0
+
+    def chat(self, messages, **kwargs):
+        self.calls += 1
+        answer = next(self.answers)
+        text = answer if isinstance(answer, str) else json.dumps(answer)
+        return LLMReply(
+            text,
+            self.model,
+            self.usage,
+            raw={
+                "choices": [
+                    {
+                        "message": {
+                            "content": text,
+                            "reasoning_content": "private reasoning is not a tool response",
+                        }
+                    }
+                ]
+            },
+        )
+
+
+def proposal(replacement):
+    return {
+        "done": True,
+        "actions": [
+            {
+                "tool": "apply_hunk",
+                "arguments": {
+                    "path": "pricing.py",
+                    "search_block": "return sum(items) + 1",
+                    "replace_block": replacement,
+                },
+            }
+        ],
+    }
+
+
+def setup_repo(root):
+    (root / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    (root / "tests").mkdir()
+    (root / "tests/test_pricing.py").write_text(
+        "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n"
+    )
+
+
+def adapter(fast, deep=(), usage=USAGE, prices=PRICES, cap=None):
+    return LiveAdapter(
+        DualTierRouter(FakeClient("fast", fast, usage), FakeClient("deep", deep, usage)),
+        Accounting(("fast", "deep"), 20000, 10, prices, cap),
+    )
+
+
+def test_fast_failure_gauge_shift_deep_success_and_trace(tmp_path, capsys):
+    setup_repo(tmp_path)
+    router = adapter([proposal("return 0")], [proposal("return sum(items)")])
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert result.rollbacks == 1 and router.dual.fast.calls == router.dual.deep.calls == 1
+    assert result.requests == 2 and result.tokens == 60
+    assert result.cost_status == "known" and result.cost_usd == pytest.approx(0.00015)
+    with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
+        trace = sink.trace(result.run_id)
+        directives = [e["directive"] for e in trace["events"]]
+    assert "SHIFT_COORDINATE" in directives and "RECALL_SINK" in directives and "VERIFY" in directives
+    from early_agi.cli import main
+
+    assert main(["trace", result.run_id, "--sink", str(tmp_path / ".netron/sink.sqlite3"), "--json"]) == 0
+    assert result.run_id in capsys.readouterr().out
+
+
+def test_pricing_caps_and_usage_fail_closed(tmp_path):
+    with pytest.raises(BudgetError, match="explicit pricing"):
+        Accounting(("fast", "deep"), 10000, 5, {}, 1)
+    setup_repo(tmp_path)
+    router = adapter([proposal("return sum(items)")], usage={}, cap=1)
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert not result.success and result.requests == 1
+    assert result.cost_usd is None and result.cost_status == "unknown"
+    assert "+ 1" in (tmp_path / "pricing.py").read_text()
+    ledger = Accounting(("fast", "deep"), 10000, 5, PRICES, 0.00001)
+    with pytest.raises(BudgetError, match="cost budget"):
+        ledger.reserve("fast", [{"content": "hello"}], 10)
+    assert ledger.requests == 0
+
+
+def test_complete_tokens_without_pricing_cost_unknown(tmp_path):
+    setup_repo(tmp_path)
+    result = solve(
+        tmp_path, "fix pricing total", adapter([proposal("return sum(items)")], prices={}), max_tokens=20000
+    )
+    assert result.success and result.cost_usd is None and result.cost_status == "unknown"
+
+
+def test_malformed_bounded_retry_charged(tmp_path):
+    setup_repo(tmp_path)
+    router = adapter(["not json", {"actions": [None]}, proposal("return sum(items)")])
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success and result.requests == 3 and result.tokens == 90
+    assert router.dual.deep.calls == 0
+
+
+def test_reflex_reverified_and_poison_rolled_back(tmp_path):
+    setup_repo(tmp_path)
+    first = solve(tmp_path, "fix pricing total", adapter([proposal("return sum(items)")]), max_tokens=20000)
+    assert first.success
+    replay = solve(tmp_path, "fix pricing total", adapter([]), max_tokens=20000)
+    assert replay.success and replay.requests == 0
+    memory = SolveMemory(tmp_path)
+    node = memory.graph.nodes(kind="solve_candidate")[-1]["payload"]
+    assert node["trusted"] is False and node["candidate"] is True
+    node["hunks"][0]["replace_block"] = "def total(items):\n    return 0\n"
+    memory.graph.put_node("solve_candidate", node, scale=0)
+    memory.close()
+    router = adapter([proposal("return sum(items)")])
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success and result.rollbacks == 1 and result.requests == 1
+    assert result.verification_mode == "pytest_full"
+
+
+def test_cached_and_reasoning_usage_not_double_charged():
+    ledger = Accounting(("fast",), 1000, 1, {"fast": PRICES["fast"]}, 1)
+    ledger.reserve("fast", [{"content": "hello"}], 100)
+    ledger.record("fast", USAGE)
+    assert ledger.tokens == 30 and ledger.spend == pytest.approx(0.000075)
+    with pytest.raises(BudgetError, match="request budget"):
+        ledger.reserve("fast", [{"content": "hello"}], 100)
+
+
+def test_missing_usage_without_usd_cap_still_stops_for_token_safety(tmp_path):
+    setup_repo(tmp_path)
+    result = solve(
+        tmp_path, "fix pricing total", adapter([proposal("return sum(items)")], usage={}), max_tokens=20000
+    )
+    assert not result.success and result.cost_status == "unknown" and result.cost_usd is None
+    assert result.requests == 1
+
+
+def test_structured_tool_calls_ignore_reasoning_content():
+    router = adapter([])
+
+    class ToolClient(FakeClient):
+        def chat(self, messages, **kwargs):
+            return LLMReply(
+                "",
+                self.model,
+                USAGE,
+                raw={
+                    "choices": [
+                        {
+                            "message": {
+                                "reasoning_content": '{"tool":"do_not_execute"}',
+                                "tool_calls": [
+                                    {"function": {"name": "read_lines", "arguments": '{"path":"pricing.py"}'}}
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+
+    router.dual.fast = ToolClient("fast", [])
+    result = router.next({"prompt": "inspect"}, 1000)
+    assert result["actions"] == [{"tool": "read_lines", "arguments": {"path": "pricing.py"}}]
+    assert router.accounting.tokens == 30
+
+
+def test_cli_explicit_pricing_file_and_missing_model_fail_without_request(tmp_path, capsys):
+    from early_agi.cli import main
+
+    setup_repo(tmp_path)
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"fast": PRICES["fast"]}))
+    assert (
+        main(
+            [
+                "solve",
+                "--repo",
+                str(tmp_path),
+                "fix pricing",
+                "--live",
+                "--fast-model",
+                "fast",
+                "--deep-model",
+                "deep",
+                "--pricing-file",
+                str(prices),
+                "--max-cost-usd",
+                "1",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert output["cost_usd"] is None and "explicit pricing" in output["error"]
+
+
+def test_live_reproducer_uses_fast_and_counts_usage(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    router = adapter(
+        [
+            {
+                "path": "tests/test_acceptance.py",
+                "content": "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n",
+            },
+            proposal("return sum(items)"),
+        ]
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert result.requests == 2 and result.tokens == 60
+    assert result.contract_provenance == "generated_reproducer"
+    assert router.dual.deep.calls == 0

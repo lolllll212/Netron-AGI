@@ -106,7 +106,7 @@ jobs:
       - name: Verify native dispatch
         run: python -c "from early_agi._native import NATIVE_AVAILABLE; assert NATIVE_AVAILABLE"
       - name: Native parity and wiring tests
-        run: python -m pytest tests/test_native_parity.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
+        run: python -m pytest tests/test_reposearch.py tests/test_native_parity.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
       - name: Offline benchmark parity with native dispatch
         run: |
           python -m early_agi.bench --tasks 10 --k 4 --timeout 60 --compact --output native-report.json

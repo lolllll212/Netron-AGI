@@ -135,6 +135,7 @@ class _Worker:
             type(response.get("returncode")) is not int
             or not isinstance(response.get("stdout"), str)
             or not isinstance(response.get("stderr"), str)
+            or response.get("verification_mode") not in {"pytest_full", "direct_fast"}
             or type(response.get("retire", False)) is not bool
         ):
             raise WorkerFailure("invalid verification reply")
@@ -184,13 +185,18 @@ class VerificationWorkerPool:
 
         self._finalizer = Finalize(self, self.close, exitpriority=10)
 
-    def run(self, root, paths=(), *, timeout_s=180):
+    def run(self, root, paths=(), *, timeout_s=180, allow_direct=False):
         if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("timeout_s must be positive and finite")
         # Validate/encode before checking out a worker: caller errors must not
         # destroy a healthy process or be mislabeled candidate crashes.
         packet = _packet(
-            {"root": str(Path(root).resolve()), "paths": list(paths), "environment": dict(os.environ)}
+            {
+                "root": str(Path(root).resolve()),
+                "paths": list(paths),
+                "environment": dict(os.environ),
+                "allow_direct": bool(allow_direct),
+            }
         )
         while True:
             with self._lock:
@@ -229,12 +235,22 @@ class VerificationWorkerPool:
             if worker:
                 self._discard(worker)
                 worker = None
-            return {"returncode": None, "stdout": "", "stderr": f"pytest timed out after {timeout_s}s"}
+            return {
+                "returncode": None,
+                "stdout": "",
+                "stderr": f"pytest timed out after {timeout_s}s",
+                "verification_mode": "pytest_full",
+            }
         except (OSError, EOFError, WorkerFailure) as exc:
             if worker:
                 self._discard(worker)
                 worker = None
-            return {"returncode": -1, "stdout": "", "stderr": f"pytest worker crashed: {type(exc).__name__}"}
+            return {
+                "returncode": -1,
+                "stdout": "",
+                "stderr": f"pytest worker crashed: {type(exc).__name__}",
+                "verification_mode": "pytest_full",
+            }
         except BaseException:
             # Includes cancellation/KeyboardInterrupt: never reuse a busy child
             # whose unread response could masquerade as the next task's result.
@@ -348,6 +364,9 @@ def _worker_main():
 
     sys.dont_write_bytecode = True
     protocol = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=0)
+    from .direct_runner import eligible
+    from .direct_runner import run as direct_run
+
     _preload_pytest(pytest)
     baseline_modules = dict(sys.modules)
     baseline_env = dict(os.environ)
@@ -363,6 +382,7 @@ def _worker_main():
             request = _read(sys.stdin.buffer)
         except EOFError:
             break
+        verification_mode = "pytest_full"
         before_threads = set(threading.enumerate())
         # dont_write_bytecode prevents writes, not stale bytecode reads. A new
         # empty cache namespace prevents accepting timestamp-valid old pycs.
@@ -386,19 +406,28 @@ def _worker_main():
                 os.chdir(request["root"])
                 sys.path[:] = [*baseline_path, request["root"]]
                 sys.argv[:] = ["pytest"]
-                status = int(
-                    pytest.main(
-                        [
-                            "-q",
-                            "--tb=short",
-                            "-p",
-                            "no:cacheprovider",
-                            "-p",
-                            "no:debugging",
-                            *request["paths"],
-                        ]
-                    )
+                direct_files = (
+                    eligible(request["root"], request["paths"], request["environment"])
+                    if request.get("allow_direct")
+                    else None
                 )
+                verification_mode = "direct_fast" if direct_files else "pytest_full"
+                if direct_files:
+                    status = direct_run(direct_files)
+                else:
+                    status = int(
+                        pytest.main(
+                            [
+                                "-q",
+                                "--tb=short",
+                                "-p",
+                                "no:cacheprovider",
+                                "-p",
+                                "no:debugging",
+                                *request["paths"],
+                            ]
+                        )
+                    )
             except BaseException as exc:
                 status = -1
                 print(f"worker exception: {type(exc).__name__}", file=sys.stderr)
@@ -433,6 +462,7 @@ def _worker_main():
             protocol,
             {
                 "returncode": status,
+                "verification_mode": verification_mode,
                 "stdout": texts[0],
                 "stderr": texts[1],
                 "retire": bool(set(threading.enumerate()) - before_threads),

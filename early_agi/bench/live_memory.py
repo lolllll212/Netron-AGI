@@ -17,11 +17,20 @@ def structural_signature(graph, root):
     import ast
     import hashlib
     import json
+    import os
     from pathlib import Path
 
     import numpy as np
 
     from early_agi.core.adaptation.signatures import StructuralSignature
+
+    indexed_sources = {}
+    if os.environ.get("NETRON_REPOSEARCH") == "1":
+        from early_agi.search import index_repo
+        from early_agi.search.engine import snapshot
+
+        index_repo(root, incremental=True)
+        indexed_sources = {name: entry["source"] for name, entry in snapshot(root).items()}
 
     class Shape(ast.NodeTransformer):
         def __init__(self):
@@ -74,7 +83,8 @@ def structural_signature(graph, root):
             or path.name.endswith("_test.py")
         ):
             continue
-        tree = Shape().visit(ast.parse(path.read_text(encoding="utf-8")))
+        source = indexed_sources.get(path.relative_to(root).as_posix())
+        tree = Shape().visit(ast.parse(source if source is not None else path.read_text(encoding="utf-8")))
         # Empty __init__ modules are boilerplate, not a shared baseline signal.
         if tree.body:
             shapes.append(ast.dump(tree, annotate_fields=True, include_attributes=False))

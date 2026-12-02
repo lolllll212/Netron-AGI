@@ -221,7 +221,7 @@ class OpenAICompatibleClient:
 
         latency_ms = (time.perf_counter() - started) * 1000.0
         try:
-            text = raw["choices"][0]["message"]["content"] or ""
+            text = raw["choices"][0]["message"].get("content") or ""
         except (KeyError, IndexError, TypeError) as exc:
             raise LLMError(f"malformed completion: {json.dumps(raw)[:400]}") from exc
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import re
 import shutil
 import subprocess
@@ -51,23 +50,12 @@ def _materialise_sandbox(spec: BranchSpec) -> tuple[Path, str]:
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
     source = Path(spec.source_root)
-    if _clean_git_source(source):
-        added = _git_output(source, "worktree", "add", "--detach", str(dest.resolve()), "HEAD")
-        if added.returncode == 0 and dest.is_dir():
-            return dest, "git_worktree"
-        shutil.rmtree(dest, ignore_errors=True)
-    shutil.copytree(source, dest, ignore=_IGNORED_COPY_PARTS)
-    return dest, "temp_copy"
+    from ...bridge.sandbox import create
+
+    return dest, create(source, dest)
 
 
 def _cleanup_sandbox(spec: BranchSpec, dest: Path, mode: str) -> None:
-    if mode == "git_worktree":
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            _git_output(
-                Path(spec.source_root),
-                "worktree",
-                "remove",
-                "--force",
-                str(dest.resolve()),
-            )
-    shutil.rmtree(dest, ignore_errors=True)
+    from ...bridge.sandbox import cleanup
+
+    cleanup(Path(spec.source_root), dest, mode)

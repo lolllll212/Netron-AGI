@@ -271,6 +271,7 @@ def run_pytest(
             "passed": None,
             "stdout": "",
             "stderr": f"pytest timed out after {timeout}s",
+            "verification_mode": "pytest_full",
         }
     stdout = (completed.stdout or "")[-4000:]
     stderr = (completed.stderr or "")[-4000:]
@@ -284,6 +285,7 @@ def run_pytest(
     constraint = f"assert {assertion.removeprefix('assert ')}" if assertion else None
     return {
         "returncode": completed.returncode,
+        "verification_mode": "pytest_full",
         "passed": passed,
         "stdout": stdout,
         "stderr": stderr,

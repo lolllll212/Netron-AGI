@@ -17,11 +17,17 @@ from typing import Any
 __all__ = [
     "NATIVE_AVAILABLE",
     "hash_workspace_files",
+    "index_repo",
     "python_hash_workspace_files",
+    "python_index_repo",
     "python_scan_python_imports",
+    "python_search_code",
+    "python_search_imports",
     "python_sha256_hex",
     "python_walk_python_files",
     "scan_python_imports",
+    "search_code",
+    "search_imports",
     "sha256_hex",
     "svd_truncate",
     "thin_svd",
@@ -469,3 +475,49 @@ def thin_svd(matrix):
         return np.linalg.svd(values, full_matrices=False)
     u, s, vt, _ = svd_truncate(values, max(1, min(values.shape)))
     return u, s, vt
+
+
+def python_index_repo(root, incremental=False):
+    from .search.engine import index
+
+    return index(root, incremental)
+
+
+def index_repo(root, incremental=False):
+    from .search.engine import index
+
+    loader = None
+    if _native_impl is not None and hasattr(_native_impl, "reposearch_index_repo"):
+        import json
+
+        def loader(path, incremental):
+            return json.loads(_native_impl.reposearch_index_repo(path, incremental))
+
+    return index(root, incremental, loader)
+
+
+def python_search_code(query, root, mode="fts", limit=20):
+    from .search.engine import search
+
+    return search(query, root, mode, limit)
+
+
+def search_code(query, root, mode="fts", limit=20):
+    from .search.engine import search
+
+    scorer = None
+    if _native_impl is not None and hasattr(_native_impl, "reposearch_bm25"):
+        import json
+
+        def scorer(documents, terms):
+            return json.loads(_native_impl.reposearch_bm25(json.dumps(documents), terms))
+
+    return search(query, root, mode, limit, scorer)
+
+
+def python_search_imports(module, root):
+    return python_search_code(module, root, "imports")
+
+
+def search_imports(module, root):
+    return search_code(module, root, "imports")

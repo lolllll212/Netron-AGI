@@ -432,3 +432,34 @@ def test_svd_direct_bridge_validation():
     for args in [([1.0], 2, 2, 1), ([float("nan")], 1, 1, 1), ([float("inf")], 1, 1, 1), ([1.0], 1, 1, 0)]:
         with pytest.raises(ValueError):
             call(*args)
+
+
+def test_reposearch_native_modes_and_incremental_parity(tmp_path):
+    netron_native = pytest.importorskip("netron_native")
+    if not hasattr(netron_native, "reposearch_index_repo"):
+        pytest.skip("reposearch extension not built")
+    from early_agi import _native
+
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg/__init__.py").write_text("")
+    (tmp_path / "pkg/a.py").write_text(
+        "from . import b\nimport ast\ndef usefulSymbol():\n    ast.parse('x')\n    print('x')\n"
+    )
+    (tmp_path / "pkg/b.py").write_text("unchanged_symbol = 1\n")
+    _native.python_index_repo(tmp_path)
+    queries = [
+        ("fts", "usefulSymbol"),
+        ("fts", "ast.parse"),
+        ("fts", "foo(bar)"),
+        ("fts", "x[0]"),
+        ("ast", "func_call(ast.parse) AND func_call(print)"),
+        ("imports", "pkg.b"),
+    ]
+    expected = [_native.python_search_code(q, tmp_path, mode) for mode, q in queries]
+    _native.index_repo(tmp_path)
+    assert [_native.search_code(q, tmp_path, mode) for mode, q in queries] == expected
+    assert _native.index_repo(tmp_path, True)["files_skipped"] == 3
+    assert _native.search_code("unchanged_symbol", tmp_path)
+    (tmp_path / "pkg/a.py").unlink()
+    assert _native.index_repo(tmp_path, True)["files_deleted"] == 1
+    assert not _native.search_code("usefulSymbol", tmp_path)

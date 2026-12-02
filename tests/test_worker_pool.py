@@ -292,3 +292,52 @@ def test_plugin_autoload_policy_recognizes_external_options():
     assert _explicit_plugins(["-pplugin"], {})
     assert _explicit_plugins([], {"PYTEST_ADDOPTS": "-p plugin"})
     assert _explicit_plugins([], {"PYTEST_PLUGINS": "plugin"})
+
+
+@pytest.mark.parametrize(
+    "source,conftest",
+    [
+        ("def test_ok():\n    assert True\n", True),
+        ("import pytest\n@pytest.fixture(autouse=True)\ndef f(): pass\ndef test_ok(): pass\n", False),
+        ("def test_ok(tmp_path): pass\n", False),
+        ("import pytest\ndef test_ok():\n    with pytest.raises(ValueError): raise ValueError()\n", False),
+        ("import pytest\n@pytest.mark.skip\ndef test_ok(): pass\n", False),
+    ],
+)
+def test_direct_rejects_pytest_features(tmp_path, source, conftest):
+    (tmp_path / "test_one.py").write_text(source)
+    if conftest:
+        (tmp_path / "conftest.py").write_text("")
+    with VerificationWorkerPool(1) as pool:
+        result = pool.run(tmp_path, ["test_one.py"], allow_direct=True)
+        assert result["verification_mode"] == "pytest_full", result
+
+
+def test_direct_opt_in_plain_and_unittest(tmp_path):
+    (tmp_path / "test_one.py").write_text("def test_ok():\n    assert 2 + 2 == 4\n")
+    (tmp_path / "test_two.py").write_text(
+        "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n"
+    )
+    with VerificationWorkerPool(1) as pool:
+        for targets in (["test_one.py"], ["test_two.py"]):
+            result = pool.run(tmp_path, targets, allow_direct=True)
+            assert result["verification_mode"] == "direct_fast", result
+            assert result["returncode"] == 0, result
+        result = pool.run(tmp_path, ["test_one.py"])
+        assert result["verification_mode"] == "pytest_full"
+        (tmp_path / "test_one.py").write_text("def test_ok():\n    assert False\n")
+        result = pool.run(tmp_path, ["test_one.py"], allow_direct=True)
+        assert result["verification_mode"] == "direct_fast" and result["returncode"] == 1
+
+
+def test_direct_rejects_ancestor_conftest_and_config(tmp_path):
+    nested = tmp_path / "tests"
+    nested.mkdir()
+    (nested / "test_ok.py").write_text("def test_ok(): pass\n")
+    with VerificationWorkerPool(1) as pool:
+        for name in ("conftest.py", "pytest.ini"):
+            config = tmp_path / name
+            config.write_text("")
+            result = pool.run(tmp_path, ["tests/test_ok.py"], allow_direct=True)
+            assert result["verification_mode"] == "pytest_full"
+            config.unlink()

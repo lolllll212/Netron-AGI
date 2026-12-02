@@ -1,3 +1,4 @@
+mod reposearch;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -623,6 +624,8 @@ fn sha256_hex(py: Python<'_>, data: &Bound<'_, PyBytes>, canonicalize: bool) -> 
 
 #[pymodule]
 fn netron_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(reposearch::reposearch_index_repo, module)?)?;
+    module.add_function(wrap_pyfunction!(reposearch::reposearch_bm25, module)?)?;
     module.add_function(wrap_pyfunction!(hash_workspace_files, module)?)?;
     module.add_function(wrap_pyfunction!(svd_truncate, module)?)?;
     module.add_function(wrap_pyfunction!(walk_python_files, module)?)?;
