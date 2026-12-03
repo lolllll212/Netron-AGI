@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from .. import _native
 from ..core.entropy_sensor import EntanglementReport
 
 __all__ = [
@@ -247,7 +248,7 @@ class BoundedChiBackend:
             q, _ = np.linalg.qr(basis, mode="reduced")
             q = q[:, : min(q.shape[1], sketch_width)]
             projected = q.T @ values
-            u_projected, singular_values, vt = np.linalg.svd(projected, full_matrices=False)
+            u_projected, singular_values, vt = _native.thin_svd(projected)
             left = q @ u_projected
         else:
             gram = values.T @ values
@@ -258,7 +259,7 @@ class BoundedChiBackend:
             q, _ = np.linalg.qr(basis, mode="reduced")
             q = q[:, : min(q.shape[1], sketch_width)]
             projected = values @ q
-            left, singular_values, vt_projected = np.linalg.svd(projected, full_matrices=False)
+            left, singular_values, vt_projected = _native.thin_svd(projected)
             vt = vt_projected @ q.T
 
         singular_values = _truncate(singular_values, rank)

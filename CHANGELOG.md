@@ -6,6 +6,98 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Persistent repository search
+
+- Add `.netron/index/` metadata-incremental Python fallback indexing with BM25,
+  AST call conjunctions and package-relative import search, plus optional pinned
+  Rust parallel parser/cache and BM25 kernels behind `_native`.
+- Add opt-in `NETRON_REPOSEARCH=1` integration for scanning, localization and live
+  signature source reuse; default offline behavior remains unchanged.
+- Add fallback/incremental/parity/cleanup tests and native Windows CI coverage.
+  Local Rust build, rustfmt and Windows native parity were verified with Rust
+  1.100.0 and maturin 1.16.0.
+
+### Opt-in live orchestration and candidate memory (Phase 3)
+
+- Add `solve --live` DualTierRouter adapter, explicit per-model pricing, complete
+  usage accounting, capped requests/tokens and fail-closed unknown billing.
+- Host the guarded solver loop with GaugeVM governor control, durable ColdSink
+  trace lineage and bounded fast-to-deep rollback escalation.
+- Persist MeraGraph repair proposals as untrusted candidate reflexes only;
+  replay requires current frozen-contract full pytest and rollback on failure.
+- Keep scripted mode and all automated tests offline; document operational limits
+  and pricing schema in [live solver usage](docs/live-solver.md).
+- Scope live reproducer synthesis to explicitly named files (or the top 3 ranked
+  files) under a 16,000-character cap with explicit truncation markers.
+- Report malformed reproducer replies with the parse error plus a bounded reply
+  preview, and allow one charged fast-to-deep fallback before aborting.
+
+### Offline standalone solver (Phase 2)
+
+- Add `early-agi solve --script ...` with deterministic prompt/import localization,
+  frozen existing/generated test contracts, guarded bounded hunk tools, temporary
+  ColdSink WAL rollback, explicit token/request budgets and unknown USD cost.
+- Require full pytest acceptance; reject collection/import-only reproducers and
+  prevent test tampering. Default to dry-run; apply checks source drift before
+  verified replacements. No live model or reflex learning is added.
+- Preserve existing CLI entrypoints and add `early-agi bench` / `trace` dispatch.
+  See [usage and honest trust limits](docs/offline-solver.md).
+
+### Verification/sandbox foundations (Phase 1)
+
+- Add opt-in statically restricted plain/unittest smoke execution tagged
+  `direct_fast`; pytest remains the default and only regression gate path.
+- Share copy-isolated sandbox lifecycle between Workspace verification and races:
+  clean detached worktrees, dirty copies preserving untracked/ignored source,
+  narrow build exclusions and explicit worktree cleanup/prune fallback.
+- Add rejection/write-isolation/teardown tests and mode-specific measured timing;
+  Windows timing must be measured locally, not inferred from Linux results.
+
+### Warm pytest gate workers
+
+- Prewarm pytest builtins and installed plugins once before capturing the trusted
+  baseline. Skip repeat plugin autoload for ordinary jobs, while respecting
+  explicit plugin requests; preserve workspace-module purge and cache isolation.
+
+- Add lazy pipe-connected verification processes with timeout/crash replacement,
+  explicit/context-manager/atexit/multiprocessing cleanup, candidate-module purge
+  and neutral-cwd restoration before replies. Integrate at the shared pytest gate
+  used by baseline, Gauge and thread/spawned BranchRacer execution.
+- Preserve tri-state gate schemas and modeled offline costs; retain cold subprocess
+  execution via `NETRON_DISABLE_WORKER_POOL=1` or `use_worker_pool=False`.
+- Harden cancellation, bounded IPC writes, reply validation, startup/close races,
+  closed-default-pool recovery and stale pre-existing bytecode reads.
+- Add real worker isolation/recovery and four-branch/two-worker race regressions,
+  plus a measured cold/warm timing helper. Warm reuse is not a fresh-interpreter
+  security guarantee; see [isolation limits](docs/verification-worker-pool.md).
+
+### Native Phase 2 (projected SVD)
+
+- Add standalone double-precision C99 Jacobi SVD with chi truncation, scaled
+  energy error, rectangular/null-space handling and explicit error statuses.
+- Add owned-buffer/GIL-released PyO3 bridge and automatic NumPy fallback; route
+  only bounded-chi projected SVD calls to preserve randomized sketch semantics.
+- Add standalone sanitizer tests, differential factor/backend tests, and a timing
+  script. No native speedup or bitwise singular-vector equivalence is claimed.
+
+### Real optional THRML sampler and Gauge LSP
+
+- Replace the `ThrmlBackend` sampling alias with lazy, real THRML Ising EBM
+  sampling behind `[thrml]`; use sequential independent singleton updates for
+  general dense graphs, seeded sampling, and explicit unscaled energy reporting.
+  Missing THRML raises an actionable error, never a mislabeled NumPy fallback.
+  Preserve the historical `thrml_informed` name and NumPy relaxation operations.
+- Add dependency-free `early-agi-gauge-lsp` stdio diagnostics using Gauge's parser
+  and checker, full-document sync, UTF-16 spans, and shutdown/exit lifecycle.
+  The server does not execute programs or access document URIs on disk.
+- Validate sampler counts/seeds strictly and reject JAX precision overflow.
+  Recover LSP sessions after invalid JSON/requests, contain parser recursion,
+  bound document storage, and enforce notification/request lifecycle semantics.
+- Harden release transport with strict headers/duplicate-key rejection and short
+  write handling; add help/version and fresh-venv installed-wheel smoke coverage
+  across Linux/Windows Python 3.10/3.13. Expand optional THRML CI to 3.10/3.13.
+- Add real optional sampler integration tests/CI and framed subprocess LSP tests.
+
 ### Native acceleration
 
 - Add the optional `netron_native` PyO3/rayon extension backed by a standalone

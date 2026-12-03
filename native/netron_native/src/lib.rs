@@ -1,9 +1,10 @@
+mod reposearch;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use pyo3::exceptions::PyOSError;
+use pyo3::exceptions::{PyMemoryError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
@@ -491,6 +492,77 @@ fn scan_python_imports_impl(
     Ok(result)
 }
 
+extern "C" {
+    fn netron_svd(
+        a: *const f64,
+        m: usize,
+        n: usize,
+        chi: usize,
+        u: *mut f64,
+        s: *mut f64,
+        vt: *mut f64,
+        error: *mut f64,
+    ) -> i32;
+}
+
+fn zero_buffer(length: usize) -> PyResult<Vec<f64>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(length)
+        .map_err(|_| PyMemoryError::new_err("SVD allocation failed"))?;
+    buffer.resize(length, 0.0);
+    Ok(buffer)
+}
+
+/// Thin row-major Jacobi factors; all allocation sizes are checked before FFI.
+#[pyfunction]
+fn svd_truncate(
+    py: Python<'_>,
+    data: Vec<f64>,
+    rows: usize,
+    cols: usize,
+    chi: usize,
+) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>, f64)> {
+    if chi == 0 || rows.checked_mul(cols) != Some(data.len()) || data.iter().any(|x| !x.is_finite())
+    {
+        return Err(PyValueError::new_err(
+            "invalid matrix shape, chi, or non-finite input",
+        ));
+    }
+    let rank = rows.min(cols).min(chi);
+    let workspace = rows
+        .min(cols)
+        .checked_mul(rows.min(cols))
+        .ok_or_else(|| PyValueError::new_err("matrix size overflow"))?;
+    for length in [data.len(), workspace] {
+        if length > (isize::MAX as usize) / std::mem::size_of::<f64>() {
+            return Err(PyValueError::new_err("matrix allocation size overflow"));
+        }
+    }
+    let mut u = zero_buffer(rows * rank)?;
+    let mut s = zero_buffer(rank)?;
+    let mut vt = zero_buffer(rank * cols)?;
+    let mut error = 0.0;
+    let status = py.allow_threads(|| unsafe {
+        netron_svd(
+            data.as_ptr(),
+            rows,
+            cols,
+            chi,
+            u.as_mut_ptr(),
+            s.as_mut_ptr(),
+            vt.as_mut_ptr(),
+            &mut error,
+        )
+    });
+    if status != 0 {
+        return Err(PyRuntimeError::new_err(format!(
+            "Jacobi SVD failed (status {status})"
+        )));
+    }
+    Ok((u, s, vt, error))
+}
+
 /// Hash every regular file below ``root`` with SHA-256 after canonical CRLF
 /// normalization. Returns ``(relative_posix_path, hex_digest, canonical_size)``
 /// tuples sorted by path.
@@ -553,7 +625,10 @@ fn sha256_hex(py: Python<'_>, data: &Bound<'_, PyBytes>, canonicalize: bool) -> 
 
 #[pymodule]
 fn netron_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(reposearch::reposearch_index_repo, module)?)?;
+    module.add_function(wrap_pyfunction!(reposearch::reposearch_bm25, module)?)?;
     module.add_function(wrap_pyfunction!(hash_workspace_files, module)?)?;
+    module.add_function(wrap_pyfunction!(svd_truncate, module)?)?;
     module.add_function(wrap_pyfunction!(walk_python_files, module)?)?;
     module.add_function(wrap_pyfunction!(scan_python_imports, module)?)?;
     module.add_function(wrap_pyfunction!(sha256_hex, module)?)?;

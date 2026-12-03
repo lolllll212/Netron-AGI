@@ -248,7 +248,7 @@ def test_pytest_gate_safe_startup_flags(tmp_path, monkeypatch, version, safe):
 
     monkeypatch.setattr(module.sys, "version_info", version)
     monkeypatch.setattr(module.subprocess, "run", run)
-    assert module.run_pytest(tmp_path)["passed"]
+    assert module.run_pytest(tmp_path, use_worker_pool=False)["passed"]
     command = calls[0]
     assert ("-P" in command) is safe
     if safe:

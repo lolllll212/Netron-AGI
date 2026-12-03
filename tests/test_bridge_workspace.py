@@ -139,3 +139,54 @@ def test_workspace_temporary_directory_cleanup_releases_windows_handle(fail):
     # Keep Workspace alive through cleanup: success cannot depend on GC.
     assert workspace.root == root
     assert not root.exists()  # Windows raises PermissionError here on a leaked handle.
+
+
+@pytest.mark.parametrize("dirty", [False, True])
+def test_repository_sandbox_write_isolation_and_git_teardown(tmp_path, dirty):
+    import subprocess
+
+    from early_agi.bridge.workspace import Workspace
+
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "module.py").write_text("VALUE = 1\n")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
+        ).stdout
+
+    git("init")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base")
+    if dirty:
+        (root / "untracked_source.py").write_text("VALUE = 2\n")
+    with Workspace(root).sandbox() as (sandbox, mode):
+        assert mode == ("temp_copy" if dirty else "git_worktree")
+        (sandbox / "module.py").write_text("VALUE = 9\n")
+        assert (root / "module.py").read_text() == "VALUE = 1\n"
+        if dirty:
+            assert (sandbox / "untracked_source.py").read_text() == "VALUE = 2\n"
+    assert not sandbox.exists()
+    assert git("worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_copy_preserves_ignored_source_excludes_only_build_paths(tmp_path):
+    from early_agi.bridge.workspace import Workspace
+
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / ".gitignore").write_text("ignored_source.py\n")
+    (root / "ignored_source.py").write_text("VALUE = 1\n")
+    for directory in (".venv-313", "node_modules", "native/netron_native/target"):
+        path = root / directory
+        path.mkdir(parents=True)
+        (path / "artifact.py").write_text("junk")
+    (root / "target").mkdir()
+    (root / "target" / "source.py").write_text("keep")
+    with Workspace(root).sandbox() as (sandbox, mode):
+        assert mode == "temp_copy"
+        assert (sandbox / "ignored_source.py").exists()
+        assert (sandbox / "target/source.py").exists()
+        assert not (sandbox / ".venv-313").exists()
+        assert not (sandbox / "native/netron_native/target").exists()

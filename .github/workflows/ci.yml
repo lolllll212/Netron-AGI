@@ -71,6 +71,11 @@ jobs:
             native/netron_native/csrc/netron_hash_test.c \
             -o /tmp/netron_hash_test
           /tmp/netron_hash_test
+          gcc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -g -Inative/netron_native/csrc \
+            native/netron_native/csrc/netron_svd.c \
+            native/netron_native/csrc/netron_svd_test.c -lm -o /tmp/netron_svd_test
+          /tmp/netron_svd_test
 
   native:
     name: native / py${{ matrix.python }} / ${{ matrix.os }}
@@ -101,7 +106,7 @@ jobs:
       - name: Verify native dispatch
         run: python -c "from early_agi._native import NATIVE_AVAILABLE; assert NATIVE_AVAILABLE"
       - name: Native parity and wiring tests
-        run: python -m pytest tests/test_native_parity.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
+        run: python -m pytest tests/test_reposearch.py tests/test_native_parity.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
       - name: Offline benchmark parity with native dispatch
         run: |
           python -m early_agi.bench --tasks 10 --k 4 --timeout 60 --compact --output native-report.json
@@ -200,3 +205,42 @@ jobs:
         run: python -m pip install -e ".[dev,bridge]"
       - name: In-memory MCP, ASGI A2A and spawned offline consolidation
         run: python -m pytest -v tests/test_consolidator.py tests/test_bridge_workspace.py tests/test_mcp_server.py tests/test_a2a_bridge.py
+
+  thrml-sampler:
+    name: optional real THRML / py${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install optional sampler
+        run: python -m pip install -e ".[dev,thrml]"
+      - name: Real Ising sampling and lazy core imports
+        run: python -m pytest tests/test_thrml_backend.py tests/test_gauge_lsp.py
+
+  gauge-lsp-wheel:
+    name: installed LSP wheel / ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build base wheel (no JAX or THRML)
+        run: |
+          python -m pip install build
+          python -m build --wheel
+      - name: Fresh venv console-entry-point and framed stdio smoke
+        run: python -c "import glob,subprocess,sys; wheels=glob.glob('dist/*.whl'); assert len(wheels)==1; subprocess.run([sys.executable,'tools/smoke_gauge_lsp.py',wheels[0]],check=True)"

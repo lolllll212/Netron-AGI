@@ -17,12 +17,20 @@ from typing import Any
 __all__ = [
     "NATIVE_AVAILABLE",
     "hash_workspace_files",
+    "index_repo",
     "python_hash_workspace_files",
+    "python_index_repo",
     "python_scan_python_imports",
+    "python_search_code",
+    "python_search_imports",
     "python_sha256_hex",
     "python_walk_python_files",
     "scan_python_imports",
+    "search_code",
+    "search_imports",
     "sha256_hex",
+    "svd_truncate",
+    "thin_svd",
     "walk_python_files",
 ]
 
@@ -406,3 +414,110 @@ _python_hash_workspace_files = python_hash_workspace_files
 _python_scan_python_imports = python_scan_python_imports
 _python_sha256_hex = python_sha256_hex
 _python_walk_python_files = python_walk_python_files
+
+
+def svd_truncate(matrix, chi):
+    """Thin factors and discarded energy, with automatic NumPy fallback.
+
+    Old Phase-1 extensions remain usable; missing Phase-2 symbols are not fatal.
+    Native failures fall back to the historical NumPy solver. No native imports
+    of NumPy's C ABI are required.
+    """
+    import operator
+
+    import numpy as np
+
+    values = np.asarray(matrix, dtype=np.float64)
+    if values.ndim != 2 or not np.all(np.isfinite(values)):
+        raise ValueError("expected a finite 2-D matrix")
+    if isinstance(chi, (bool, np.bool_)):
+        raise ValueError("chi must be an integer >= 1")
+    try:
+        chi = operator.index(chi)
+    except TypeError as exc:
+        raise ValueError("chi must be an integer >= 1") from exc
+    if chi < 1:
+        raise ValueError("chi must be an integer >= 1")
+    rows, cols = values.shape
+    rank = min(rows, cols, chi)
+    if NATIVE_AVAILABLE and hasattr(_native_impl, "svd_truncate"):
+        try:
+            u, s, vt, error = _native_impl.svd_truncate(values.ravel().tolist(), rows, cols, chi)
+            u = np.asarray(u).reshape(rows, rank)
+            s = np.asarray(s)
+            vt = np.asarray(vt).reshape(rank, cols)
+            if (
+                s.shape != (rank,)
+                or not all(np.all(np.isfinite(x)) for x in (u, s, vt, error))
+                or np.any(s < 0)
+                or np.any(np.diff(s) > 0)
+                or not 0 <= float(error) <= 1
+            ):
+                raise ValueError("invalid native SVD factors")
+            return u, s, vt, float(error)
+        except (ValueError, RuntimeError, OverflowError, MemoryError):
+            pass
+    u, s, vt = np.linalg.svd(values, full_matrices=False)
+    scale = float(s[0]) if s.size else 0.0
+    normalized = s / scale if scale else s
+    total = float(normalized @ normalized)
+    kept = float(normalized[:rank] @ normalized[:rank])
+    error = max(0.0, 1.0 - min(1.0, kept / total)) if total else 0.0
+    return u[:, :rank], s[:rank], vt[:rank], error
+
+
+def thin_svd(matrix):
+    """Compatibility SVD seam; fallback factors are exactly NumPy's factors."""
+    import numpy as np
+
+    values = np.asarray(matrix, dtype=np.float64)
+    if not NATIVE_AVAILABLE or not hasattr(_native_impl, "svd_truncate"):
+        return np.linalg.svd(values, full_matrices=False)
+    u, s, vt, _ = svd_truncate(values, max(1, min(values.shape)))
+    return u, s, vt
+
+
+def python_index_repo(root, incremental=False):
+    from .search.engine import index
+
+    return index(root, incremental)
+
+
+def index_repo(root, incremental=False):
+    from .search.engine import index
+
+    loader = None
+    if _native_impl is not None and hasattr(_native_impl, "reposearch_index_repo"):
+        import json
+
+        def loader(path, incremental):
+            return json.loads(_native_impl.reposearch_index_repo(path, incremental))
+
+    return index(root, incremental, loader)
+
+
+def python_search_code(query, root, mode="fts", limit=20):
+    from .search.engine import search
+
+    return search(query, root, mode, limit)
+
+
+def search_code(query, root, mode="fts", limit=20):
+    from .search.engine import search
+
+    scorer = None
+    if _native_impl is not None and hasattr(_native_impl, "reposearch_bm25"):
+        import json
+
+        def scorer(documents, terms):
+            return json.loads(_native_impl.reposearch_bm25(json.dumps(documents), terms))
+
+    return search(query, root, mode, limit, scorer)
+
+
+def python_search_imports(module, root):
+    return python_search_code(module, root, "imports")
+
+
+def search_imports(module, root):
+    return search_code(module, root, "imports")

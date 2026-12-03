@@ -405,3 +405,10 @@ early-agi consolidate --sink /path/to/sink.sqlite3 --user-id alice
 
 Offline sleep consolidation uses zero LLM tokens and retains append-only memory
 lineage. See [ecosystem setup, scope, approval and security boundaries](docs/ecosystem-bridge.md).
+
+### Optional THRML sampler and Gauge editor diagnostics (unreleased)
+
+`pip install '.[thrml]'` enables real Ising EBM sampling through
+`get_backend("thrml").block_gibbs(...)`; imports and core relaxation remain light.
+`early-agi-gauge-lsp` provides offline parser/checker diagnostics over stdio, with
+no model calls or program execution. See [setup, limits and release checks](docs/thrml-and-gauge-lsp.md).

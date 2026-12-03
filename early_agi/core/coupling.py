@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import posixpath
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -28,6 +29,8 @@ IGNORED_DIRS = {
     "node_modules",
     "build",
     "dist",
+    "htmlcov",
+    "target",
     ".mypy_cache",
     ".pytest_cache",
     ".ruff_cache",
@@ -185,6 +188,12 @@ class RepoScanner:
         self.max_entities = max(1, max_entities)
 
     def _scan_files(self) -> tuple[list[Path], bool]:
+        if os.environ.get("NETRON_REPOSEARCH") == "1":
+            from ..search.engine import snapshot
+
+            _native.index_repo(self.root, incremental=True)
+            names = sorted(snapshot(self.root))
+            return [self.root / name for name in names[: self.max_files]], len(names) > self.max_files
         # Path-only enumeration is bounded before the single AST parse pass.
         # Symlinked Python files are rejected by both native and fallback walks.
         try:

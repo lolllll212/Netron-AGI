@@ -15,6 +15,8 @@ from pathlib import Path
 from early_agi.core.cold_sink import ColdSink, SinkScope
 from early_agi.operators.dark_state import ast_syntax_gate, pytest_gate
 
+from .sandbox import excluded, repository_sandbox
+
 EXCLUDED = frozenset({".git", ".netron", ".venv", "node_modules", "__pycache__", ".pytest_cache"})
 _LOCKS = {}
 _LOCAL = threading.local()
@@ -119,9 +121,16 @@ class Workspace:
         result = {}
         total = 0
         for directory, dirs, names in os.walk(self.root, followlinks=False):
-            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and not (Path(directory) / d).is_symlink())
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not excluded((Path(directory) / d).relative_to(self.root))
+                and not (Path(directory) / d).is_symlink()
+            )
             for name in sorted(names):
                 path = Path(directory) / name
+                if excluded(path.relative_to(self.root)):
+                    continue
                 if path.is_symlink():
                     continue
                 if not path.is_file():
@@ -213,6 +222,15 @@ class Workspace:
             path.write_bytes(base64.b64decode(item["data"]))
             path.chmod(item["mode"])
 
+    @contextmanager
+    def sandbox(self):
+        # Exit the inner lifecycle before TemporaryDirectory removes its parent.
+        with (
+            tempfile.TemporaryDirectory(prefix="netron-repository-") as tmp,
+            repository_sandbox(self.root, Path(tmp) / "repo") as (root, mode),
+        ):
+            yield root, mode
+
     def verify(self, gates=None, timeout_s=30):
         if not 0 < timeout_s <= 300:
             raise ValueError("timeout_s must be in (0,300]")
@@ -220,8 +238,7 @@ class Workspace:
         if not names or set(names) - {"syntax_valid", "tests_passing"}:
             raise ValueError("unknown or empty gate set")
         # Even test-generated files stay off the primary tree.
-        with tempfile.TemporaryDirectory(prefix="netron-verify-") as tmp:
-            self.copy_to(tmp)
+        with self.sandbox() as (tmp, _mode):
             sources = {str(p.relative_to(tmp)): p.read_text() for p in Path(tmp).rglob("*.py")}
             checks = {
                 "syntax_valid": ast_syntax_gate("syntax_valid"),
