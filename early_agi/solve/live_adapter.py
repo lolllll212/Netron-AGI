@@ -1,9 +1,54 @@
 """Opt-in DualTierRouter text/tool adapter; no hidden transport retries."""
 
+import html
 import json
+import re
 
 from ..llm.client import LLMError, extract_json
 from .accounting import BudgetError
+
+TOOL_NAMES = frozenset({"read_lines", "search_repo", "apply_hunk", "run_verification"})
+_MAX_TOOL_CALL_CHARS = 16000
+_TOOL_CALL = re.compile(r"\s*<tool_call>(.*?)</tool_call>\s*", re.DOTALL)
+_TOOL_NAME = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*")
+_TOOL_ARG = re.compile(r"\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.DOTALL)
+_INTEGER_ARGUMENTS = frozenset({"start", "end"})
+
+
+def _parse_tool_call(text):
+    """Strict bounded fallback for providers that emit one XML <tool_call> block."""
+    if not isinstance(text, str) or len(text) > _MAX_TOOL_CALL_CHARS:
+        raise ValueError("tool_call response must be bounded text")
+    block = _TOOL_CALL.fullmatch(text)
+    if block is None:
+        raise ValueError("expected exactly one <tool_call> block")
+    body = block.group(1)
+    match = _TOOL_NAME.match(body)
+    if match is None:
+        raise ValueError("missing tool name")
+    tool = match.group(1)
+    if tool not in TOOL_NAMES:
+        raise ValueError(f"tool not allowed: {tool}")
+    arguments = {}
+    position = match.end()
+    while position < len(body):
+        if not body[position:].strip():
+            break
+        argument = _TOOL_ARG.match(body, position)
+        if argument is None:
+            raise ValueError("malformed tool_call arguments")
+        key = html.unescape(argument.group(1)).strip()
+        value = html.unescape(argument.group(2))
+        if not key or key in arguments:
+            raise ValueError("malformed tool_call arguments")
+        if key in _INTEGER_ARGUMENTS:
+            raw = value.strip()
+            if not raw.isascii() or not raw.isdigit():
+                raise ValueError(f"{key} must be a nonnegative integer")
+            value = int(raw)
+        arguments[key] = value
+        position = argument.end()
+    return {"actions": [{"tool": tool, "arguments": arguments}]}
 
 
 class LiveAdapter:
@@ -69,7 +114,10 @@ class LiveAdapter:
                 # reasoning_content is deliberately not interpreted as tool JSON.
                 if not isinstance(reply.text, str):
                     raise ValueError("completion content must be text")
-                data = extract_json(reply.text)
+                if "<tool_call>" in reply.text:
+                    data = _parse_tool_call(reply.text)
+                else:
+                    data = extract_json(reply.text)
             if not isinstance(data, dict):
                 raise ValueError("JSON object required")
             if reproducer:
@@ -83,7 +131,7 @@ class LiveAdapter:
                 or any(
                     not isinstance(a, dict)
                     or not isinstance(a.get("arguments", {}), dict)
-                    or a.get("tool") not in {"read_lines", "search_repo", "apply_hunk", "run_verification"}
+                    or a.get("tool") not in TOOL_NAMES
                     for a in actions
                 )
             ):

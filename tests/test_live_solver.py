@@ -261,6 +261,60 @@ def test_structured_tool_calls_ignore_reasoning_content():
     assert router.accounting.tokens == 30
 
 
+def test_xml_tool_call_fallback_parses_and_coerces_integers():
+    router = adapter([])
+    xml = (
+        "<tool_call>read_lines<arg_key>path</arg_key><arg_value>pricing.py</arg_value>"
+        "<arg_key>start</arg_key><arg_value>2</arg_value>"
+        "<arg_key>end</arg_key><arg_value>3</arg_value></tool_call>"
+    )
+
+    class XmlClient(FakeClient):
+        def chat(self, messages, **kwargs):
+            return LLMReply(
+                xml,
+                self.model,
+                USAGE,
+                raw={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": xml,
+                                "reasoning_content": (
+                                    "<tool_call>run_verification<arg_key>targets</arg_key>"
+                                    "<arg_value>do_not_execute</arg_value></tool_call>"
+                                ),
+                            }
+                        }
+                    ]
+                },
+            )
+
+    router.dual.fast = XmlClient("fast", [])
+    result = router.next({"prompt": "inspect"}, 1000)
+    assert result["actions"] == [
+        {
+            "tool": "read_lines",
+            "arguments": {"path": "pricing.py", "start": 2, "end": 3},
+        }
+    ]
+    assert router.accounting.tokens == 30
+
+
+def test_xml_tool_call_fallback_rejects_unknown_tool_but_charges_tokens():
+    router = adapter([])
+    xml = "<tool_call>do_not_execute<arg_key>path</arg_key><arg_value>pricing.py</arg_value></tool_call>"
+
+    class XmlClient(FakeClient):
+        def chat(self, messages, **kwargs):
+            return LLMReply(xml, self.model, USAGE, raw={"choices": [{"message": {"content": xml}}]})
+
+    router.dual.fast = XmlClient("fast", [])
+    result = router.next({"prompt": "inspect"}, 1000)
+    assert result["actions"] == [] and result["tokens"] == 30
+    assert "tool not allowed" in result["step_error"]
+
+
 def test_cli_explicit_pricing_file_and_missing_model_fail_without_request(tmp_path, capsys):
     from early_agi.cli import main
 

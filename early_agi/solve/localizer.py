@@ -96,7 +96,7 @@ def localize(root, prompt, top_k=8, max_tests=8):
         for match in search_code(prompt, root):
             name = match["file_path"]
             search_scores[name] = search_scores.get(name, 0) + match["score"]
-    files, tests = [], []
+    files, tests, explicit_sources = [], [], []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root).as_posix()
         if _excluded(relative) or path.is_symlink():
@@ -121,6 +121,8 @@ def localize(root, prompt, top_k=8, max_tests=8):
                     explicit = max(explicit, 500_000)
                 elif lower_relative.endswith("/" + named):
                     explicit = max(explicit, 750_000)
+            if explicit:
+                explicit_sources.append(relative)
             search = search_scores.get(relative, 0)
             files.append(
                 (
@@ -131,7 +133,18 @@ def localize(root, prompt, top_k=8, max_tests=8):
             )
     ranked_files = sorted(files, key=lambda item: (-item[0], item[2]))[:top_k]
     ranked = [name for _, _, name in ranked_files]
-    sources = [name for _, relevant, name in ranked_files if relevant] or ranked
+    if explicit_sources:
+        # Explicitly named files are authoritative: only those files and the
+        # modules that directly import them may drive test selection.
+        named = set(explicit_sources)
+        dependents = {
+            source
+            for source, targets in graph.edges.items()
+            if source in graph.modules and any(target in targets for target in named)
+        }
+        sources = sorted(named | dependents)
+    else:
+        sources = [name for _, relevant, name in ranked_files if relevant] or ranked
     scored_tests = []
     for test in tests:
         text = (root / test).read_text(encoding="utf-8", errors="replace")

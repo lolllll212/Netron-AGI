@@ -403,6 +403,9 @@ def main(argv=None):
     mode.add_argument("--dry-run", action="store_true")
     for flag, default in (("max-attempts", 4), ("max-steps", 8), ("max-tokens", 10000), ("max-requests", 32)):
         parser.add_argument("--" + flag, type=int, default=default)
+    parser.add_argument(
+        "--timeout", type=float, default=60.0, help="per-verification pytest timeout in seconds"
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.live:
@@ -453,6 +456,7 @@ def main(argv=None):
         max_steps=args.max_steps,
         max_tokens=args.max_tokens,
         max_requests=args.max_requests,
+        timeout_s=args.timeout,
     )
     print(
         json.dumps(result.as_dict(), indent=2)

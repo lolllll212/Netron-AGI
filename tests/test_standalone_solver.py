@@ -74,6 +74,32 @@ def test_localizer_prioritizes_explicit_file_paths(tmp_path):
     assert result["editable_paths"][0] == "tools/time_worker_pool.py"
 
 
+def test_explicit_untested_file_does_not_select_unrelated_tests(tmp_path):
+    root = repo(tmp_path)
+    target = root / "tools/time_worker_pool.py"
+    target.parent.mkdir()
+    target.write_text("def run():\n    return 1\n")
+    (root / "tests/test_live_solver.py").write_text(
+        "from pricing import total\ndef test_live_solver():\n    assert total([2, 3]) == 5\n"
+    )
+    result = localize(root, "fix tools/time_worker_pool.py; worker pool hangs")
+    assert result["editable_paths"][0] == "tools/time_worker_pool.py"
+    assert result["test_targets"] == []
+
+
+def test_explicit_file_selects_tests_for_direct_dependents(tmp_path):
+    root = repo(tmp_path)
+    target = root / "tools/time_worker_pool.py"
+    target.parent.mkdir()
+    target.write_text("def run():\n    return 1\n")
+    (root / "tools/runner.py").write_text("from tools.time_worker_pool import run\n")
+    (root / "tests/test_runner.py").write_text(
+        "from tools.runner import run\ndef test_runner():\n    assert run() == 1\n"
+    )
+    result = localize(root, "fix tools/time_worker_pool.py; worker pool hangs")
+    assert result["test_targets"] == ["tests/test_runner.py"]
+
+
 def test_generic_cli_stem_does_not_match_client_tests(tmp_path):
     (tmp_path / "cli.py").write_text("def main():\n    return 0\n")
     (tmp_path / "tests").mkdir()
@@ -249,6 +275,39 @@ def test_caps_never_promote_or_apply(tmp_path, kwargs):
     result = solve(root, "fix pricing total", ScriptedRouter(script), apply=True, **kwargs)
     assert not result.success and result.cost_usd is None
     assert "+ 1" in (root / "pricing.py").read_text()
+
+
+def test_cli_timeout_flag_propagates_to_solve(tmp_path, monkeypatch):
+    from early_agi import cli
+    from early_agi.solve import solver as solver_module
+
+    root = repo(tmp_path)
+    script = tmp_path.parent / (tmp_path.name + "-timeout-script.json")
+    script.write_text(json.dumps({"responses": [action("return sum(items)")]}))
+    seen = {}
+
+    def fake_solve(*args, **kwargs):
+        seen.update(kwargs)
+        return solver_module.SolveResult(success=True)
+
+    monkeypatch.setattr(solver_module, "solve", fake_solve)
+    assert (
+        cli.main(
+            [
+                "solve",
+                "--repo",
+                str(root),
+                "fix pricing total",
+                "--script",
+                str(script),
+                "--timeout",
+                "75",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert seen["timeout_s"] == 75
 
 
 def test_cli_defaults_to_offline_dry_run(tmp_path, capsys):
