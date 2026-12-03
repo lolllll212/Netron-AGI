@@ -310,6 +310,32 @@ def test_cli_timeout_flag_propagates_to_solve(tmp_path, monkeypatch):
     assert seen["timeout_s"] == 75
 
 
+def test_cli_missing_repo_fails_without_traceback(tmp_path, capsys):
+    from early_agi.cli import main
+
+    script = tmp_path.parent / (tmp_path.name + "-missing-repo-script.json")
+    script.write_text(json.dumps({"responses": [action("return sum(items)")]}))
+    missing = tmp_path / "missing-repo"
+    assert (
+        main(
+            [
+                "solve",
+                "--repo",
+                str(missing),
+                "fix pricing total",
+                "--script",
+                str(script),
+                "--json",
+            ]
+        )
+        == 1
+    )
+    output = json.loads(capsys.readouterr().out)
+    assert not output["success"]
+    assert "existing non-symlink directory" in output["error"]
+    assert output["cost_status"] == "unknown" and output["cost_usd"] is None
+
+
 def test_cli_defaults_to_offline_dry_run(tmp_path, capsys):
     from early_agi.cli import main
 

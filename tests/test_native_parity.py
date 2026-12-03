@@ -462,4 +462,6 @@ def test_reposearch_native_modes_and_incremental_parity(tmp_path):
     assert _native.search_code("unchanged_symbol", tmp_path)
     (tmp_path / "pkg/a.py").unlink()
     assert _native.index_repo(tmp_path, True)["files_deleted"] == 1
-    assert not _native.search_code("usefulSymbol", tmp_path)
+    # ``usefulSymbol`` also tokenizes to the shared component ``symbol``, which
+    # still occurs in pkg/b.py; use its unique component to check deletion.
+    assert not _native.search_code("useful", tmp_path)

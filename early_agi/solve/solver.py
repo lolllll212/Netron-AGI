@@ -19,6 +19,91 @@ from .guardrails import Firewall, PolicyError, check_diff
 from .localizer import localize
 from .tools import Tools
 
+REPRODUCER_SOURCE_LIMIT = 16000
+REPRODUCER_SOURCE_FILES = 3
+_TRUNCATED_SOURCE = "\n...[truncated]...\n"
+
+
+def _bounded_reproducer_sources(localized, source_text, limit=REPRODUCER_SOURCE_LIMIT):
+    """Scope reproducer context to explicit files (or top 3) under a hard cap."""
+    explicit = list(localized.get("explicit_paths") or ())
+    candidates = explicit or list(localized.get("editable_paths") or ())[:REPRODUCER_SOURCE_FILES]
+    pending = [(name, source_text[name]) for name in candidates if name in source_text]
+    sources, remaining = {}, limit
+    for name, text in pending:
+        if remaining <= 0:
+            break
+        if len(text) <= remaining:
+            sources[name] = text
+            remaining -= len(text)
+            continue
+        keep = remaining - len(_TRUNCATED_SOURCE)
+        if keep > 0:
+            sources[name] = text[:keep] + _TRUNCATED_SOURCE
+        remaining = 0
+    return sources
+
+
+def _model_observations(observations, attempt_start, limit=20):
+    """Bounded prompt view; the full observation log stays on SolveResult."""
+    deduped, seen_reads = [], set()
+    for index in range(len(observations) - 1, -1, -1):
+        item = observations[index]
+        if item.get("tool") == "read_lines":
+            # Keep only the newest payload for a repeated window, and drop
+            # rolled-back slices entirely so prompts stay small.
+            key = (item.get("path"), item.get("start"), item.get("end"))
+            if key in seen_reads:
+                continue
+            seen_reads.add(key)
+            if index < attempt_start:
+                continue
+        deduped.append(item)
+    deduped.reverse()
+    window = deduped[-limit:]
+    latest_error = next((item for item in reversed(deduped) if "error" in item), None)
+    if latest_error is not None and latest_error not in window:
+        window = [latest_error, *window[-(limit - 1) :]]
+    return window
+
+
+def _request_reproducer(router, context, max_tokens, rejection=None):
+    """Ask for a reproducer; a rejected fast answer retries once on the deep tier."""
+    if rejection is None:
+        return router.synthesize_reproducer(context, max_tokens)
+    try:
+        return router.synthesize_reproducer(context, max_tokens, rejection=rejection)
+    except TypeError as exc:
+        if "rejection" not in str(exc):
+            raise
+        return router.synthesize_reproducer(context, max_tokens)
+
+
+def _install_reproducer(root, firewall, reproducer, timeout_s):
+    """Write and freeze a generated reproducer; raise PolicyError when rejected."""
+    if not isinstance(reproducer, dict):
+        raise PolicyError("reproducer must be an object with path and content")
+    name = str(reproducer.get("path", "")).replace("\\", "/").strip()
+    content = str(reproducer.get("content", ""))
+    if not name.startswith("tests/test_") or not name.endswith(".py"):
+        raise PolicyError(f"reproducer must be a new tests/test_*.py file (got: {name})")
+    try:
+        path = firewall.path(name)
+    except PolicyError as exc:
+        raise PolicyError(f"reproducer must be a new tests/test_*.py file (got: {name}): {exc}") from exc
+    if path.exists():
+        raise PolicyError(f"reproducer must be a new tests/test_*.py file (got: {name})")
+    if len(content) > 16000:
+        raise PolicyError(f"reproducer too large (got: {len(content)} chars)")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    try:
+        contract = freeze(root, [name], "generated_reproducer", timeout_s)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return name, content, contract
+
 
 class ScriptedRouter:
     """Each response is a dict of bounded tool calls plus declared token usage.
@@ -116,30 +201,63 @@ def solve(
             }
             firewall = Firewall(root, localized["editable_paths"])
             baseline = {name: firewall.path(name).read_text() for name in firewall.editable}
+            # Explicitly named files may sit outside the editable allowlist; they are
+            # read-only context for reproducer synthesis and never enter the diff.
+            source_text = dict(baseline)
+            for name in localized.get("explicit_paths", ()):
+                if name in source_text:
+                    continue
+                try:
+                    target = firewall.path(name)
+                    if target.is_file():
+                        source_text[name] = target.read_text()
+                except (PolicyError, OSError):
+                    continue
             tools = Tools(firewall, baseline, max_diff_lines, timeout_s)
             pristine = Workspace(root).files()
             target_hashes = tuple((name, digest(root / name)) for name in targets)
             existing = tools.run_verification(targets) if targets else {"passed": True}
             generated = []
+            generated_context = None
             if existing["passed"] is True:
                 reproducer = getattr(router, "reproducer", None)
-                if not reproducer and live:
-                    reproducer = router.synthesize_reproducer(
-                        {"prompt": prompt, "localization": localized, "sources": baseline}, max_tokens
-                    )
-                if not reproducer:
-                    raise PolicyError("green/no tests: an explicit generated reproducer is required")
-                name, content = reproducer["path"], reproducer["content"]
-                path = firewall.path(name)
-                if not name.startswith("tests/test_") or path.exists() or not name.endswith(".py"):
-                    raise PolicyError("reproducer must be a new tests/test_*.py file")
-                if len(content) > 16000:
-                    raise PolicyError("reproducer too large")
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content)
+                installed = False
+                rejection = None
+                if reproducer is None and live:
+                    reproducer_context = {
+                        "prompt": prompt,
+                        "localization": localized,
+                        "sources": _bounded_reproducer_sources(localized, source_text),
+                        "existing_tests": sorted(name for name in before_tests if name.startswith("tests/")),
+                    }
+                    try:
+                        for tier in ("fast", "deep"):
+                            candidate = _request_reproducer(router, reproducer_context, max_tokens, rejection)
+                            try:
+                                name, content, contract = _install_reproducer(
+                                    root, firewall, candidate, timeout_s
+                                )
+                            except PolicyError as exc:
+                                # A rejected path or a non-failing reproducer earns
+                                # one deep-tier retry with the reason attached.
+                                rejection = str(exc)
+                                if tier == "fast":
+                                    continue
+                                raise PolicyError(f"reproducer rejected: {rejection}") from exc
+                            reproducer = candidate
+                            installed = True
+                            break
+                    finally:
+                        pop_steps = getattr(router, "pop_reproducer_steps", None)
+                        if memory and pop_steps:
+                            for step in pop_steps():
+                                memory.event("MODEL_STEP", reproducer=True, **step)
+                if not installed:
+                    if reproducer is None:
+                        raise PolicyError("green/no tests: an explicit generated reproducer is required")
+                    name, content, contract = _install_reproducer(root, firewall, reproducer, timeout_s)
                 generated = [name]
-                # Validate the reproducer on its own, not an unrelated failure.
-                contract = freeze(root, generated, "generated_reproducer", timeout_s)
+                generated_context = {name: content[:16000]}
                 targets = list(dict.fromkeys([*targets, name]))
             else:
                 validate_baseline(existing, timeout_s)
@@ -173,6 +291,7 @@ def solve(
                 replaying = replay_pending
                 replay_pending = False
                 result.attempts += 1
+                attempt_observation_start = len(result.observations)
                 checkpoint = sink.put("solve_checkpoint", {"attempt": attempt, "files": attempt_snapshot})
                 done = False
                 if governance:
@@ -200,10 +319,14 @@ def solve(
                         context = {
                             "prompt": prompt,
                             "localization": localized,
-                            "observations": result.observations[-20:],
+                            "observations": _model_observations(
+                                result.observations, attempt_observation_start
+                            ),
                         }
                         if baseline_context:
                             context["baseline"] = baseline_context
+                        if generated_context:
+                            context["generated_reproducer"] = generated_context
                         response = router.next(context, max_tokens - result.tokens)
                         usage = response.get("tokens")
                         if type(usage) is not int or usage < 0:
@@ -408,6 +531,22 @@ def main(argv=None):
     )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    repo = Path(args.repo)
+    if repo.is_symlink() or not repo.is_dir():
+        print(
+            json.dumps(
+                {
+                    "success": False,
+                    "error": (
+                        "repo must be an existing non-symlink directory: "
+                        f"{args.repo} (pass a real --repo path)"
+                    ),
+                    "cost_usd": None,
+                    "cost_status": "unknown",
+                }
+            )
+        )
+        return 1
     if args.live:
         from ..llm.client import OpenAICompatibleClient
         from ..llm.router import DualTierRouter

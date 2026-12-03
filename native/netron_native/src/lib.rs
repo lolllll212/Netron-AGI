@@ -523,7 +523,8 @@ fn svd_truncate(
     cols: usize,
     chi: usize,
 ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>, f64)> {
-    if chi == 0 || rows.checked_mul(cols) != Some(data.len()) || data.iter().any(|x| !x.is_finite()) {
+    if chi == 0 || rows.checked_mul(cols) != Some(data.len()) || data.iter().any(|x| !x.is_finite())
+    {
         return Err(PyValueError::new_err(
             "invalid matrix shape, chi, or non-finite input",
         ));

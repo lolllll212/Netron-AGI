@@ -62,7 +62,9 @@ This checkout implements Gauge in `early_agi.gauge` (not a separately installed
 `netron_plastic.gauge` module). `SolveGovernance` instantiates the real GaugeVM and
 uses its kernel thermodynamic governor to direct the external guarded solver loop.
 It does **not** compile hunk actions into Gauge source/bytecode. Initial localization
-is deterministic/read-only; reproducer generation and initial patching use fast.
+is deterministic/read-only; reproducer generation uses fast with one bounded deep
+fallback on a malformed reproducer response (diagnostic + reply preview fed back),
+and initial patching uses fast.
 A failed fast attempt emits RECALL_SINK, restores the ColdSink checkpoint, and
 permits SHIFT_COORDINATE/deep escalation. Successful fast steps do not escalate.
 

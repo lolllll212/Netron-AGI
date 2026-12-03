@@ -26,10 +26,12 @@ class FakeClient:
         self.model, self.answers, self.usage = model, iter(answers), usage
         self.calls = 0
         self.messages = []
+        self.kwargs = []
 
     def chat(self, messages, **kwargs):
         self.calls += 1
         self.messages.append(messages)
+        self.kwargs.append(kwargs)
         answer = next(self.answers)
         text = answer if isinstance(answer, str) else json.dumps(answer)
         return LLMReply(
@@ -362,3 +364,267 @@ def test_live_reproducer_uses_fast_and_counts_usage(tmp_path):
     assert result.requests == 2 and result.tokens == 60
     assert result.contract_provenance == "generated_reproducer"
     assert router.dual.deep.calls == 0
+
+
+def test_reproducer_context_bounded_to_explicit_target(tmp_path):
+    small = "def value():\n    return 1\n"
+    (tmp_path / "small.py").write_text(small)
+    for index in range(3):
+        (tmp_path / f"large_{index}.py").write_text("# unrelated value filler\n" * 1000)
+    router = adapter(
+        [
+            {
+                "path": "tests/test_acceptance.py",
+                "content": ("from small import value\ndef test_value():\n    assert value() == 2\n"),
+            },
+            {
+                "done": True,
+                "actions": [
+                    {
+                        "tool": "apply_hunk",
+                        "arguments": {
+                            "path": "small.py",
+                            "search_block": "return 1",
+                            "replace_block": "return 2",
+                        },
+                    }
+                ],
+            },
+        ]
+    )
+    router.accounting.max_tokens = 30000
+    result = solve(tmp_path, "fix small.py value returning wrong value", router, max_tokens=30000)
+    assert result.success, result.as_dict()
+    context = json.loads(router.dual.fast.messages[0][1]["content"])
+    assert context["localization"]["explicit_paths"] == ["small.py"]
+    assert context["sources"] == {"small.py": small}
+    assert sum(len(text) for text in context["sources"].values()) <= 16000
+
+
+def test_reproducer_source_context_fits_30000_token_cap(tmp_path):
+    small = "def value():\n    return 1\n"
+    (tmp_path / "small.py").write_text(small)
+    for index in range(3):
+        (tmp_path / f"large_{index}.py").write_text("# unrelated value filler\n" * 4000)
+    router = adapter(
+        [
+            {
+                "path": "tests/test_acceptance.py",
+                "content": "from small import value\ndef test_value():\n    assert value() == 2\n",
+            },
+            {
+                "done": True,
+                "actions": [
+                    {
+                        "tool": "apply_hunk",
+                        "arguments": {
+                            "path": "small.py",
+                            "search_block": "return 1",
+                            "replace_block": "return 2",
+                        },
+                    }
+                ],
+            },
+        ]
+    )
+    router.accounting.max_tokens = 30000
+    result = solve(tmp_path, "fix small.py value returning wrong value", router, max_tokens=30000)
+    assert result.success, result.as_dict()
+    messages = router.dual.fast.messages[0]
+    context = json.loads(messages[1]["content"])
+    assert context["sources"] == {"small.py": small}
+    # Mirror Accounting.reserve's conservative UTF-8 prompt bound.
+    prompt_bound = sum(len(message["content"].encode()) + 32 for message in messages) + 64
+    assert prompt_bound < 30000
+
+
+def test_malformed_fast_reproducer_falls_back_to_deep_with_diagnostics(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    malformed = '{"path": "tests/test_acceptance.py", "content": "not closed"'
+    router = adapter(
+        [malformed, proposal("return sum(items)")],
+        [
+            {
+                "path": "tests/test_acceptance.py",
+                "content": "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n",
+            }
+        ],
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 1
+    assert result.requests == 3 and result.tokens == 90
+    assert [entry["model"] for entry in result.usage] == ["fast", "deep", "fast"]
+    feedback = router.dual.deep.messages[0][-1]["content"]
+    assert "malformed reproducer response" in feedback
+    assert "not closed" in feedback
+    assert len(feedback) < 1000
+    system = router.dual.fast.messages[0][0]["content"]
+    assert "<tool_call>" in system and "raw JSON object" in system
+
+
+def test_reproducer_fallback_respects_request_cap(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    router = adapter(
+        ["not json"],
+        [{"path": "tests/test_acceptance.py", "content": "from pricing import total\n"}],
+    )
+    router.accounting.max_requests = 1
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert not result.success and "request budget" in result.error.lower()
+    assert router.dual.fast.calls == 1 and router.dual.deep.calls == 0
+    assert result.requests == 1
+
+
+def test_malformed_reproducer_on_both_tiers_reports_both_diagnostics(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    router = adapter(["fast reply is not json"], ["deep reply is also not json"])
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert not result.success
+    assert "fast reply is not json" in result.error
+    assert "deep reply is also not json" in result.error
+    assert [entry["model"] for entry in result.usage] == ["fast", "deep"]
+
+
+def test_generated_reproducer_content_is_in_solver_context(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    content = "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n"
+    router = adapter(
+        [
+            {"path": "tests/test_acceptance.py", "content": content},
+            proposal("return sum(items)"),
+        ]
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    context = json.loads(router.dual.fast.messages[1][1]["content"])
+    assert context["generated_reproducer"] == {"tests/test_acceptance.py": content}
+
+
+def test_rolled_back_read_lines_are_pruned_from_model_context(tmp_path):
+    setup_repo(tmp_path)
+    read = {
+        "done": False,
+        "actions": [{"tool": "read_lines", "arguments": {"path": "pricing.py", "start": 1, "end": 2}}],
+    }
+    router = adapter(
+        [read, proposal("return 0")],
+        [read, proposal("return sum(items)")],
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert result.rollbacks == 1
+    assert sum(o.get("tool") == "read_lines" for o in result.observations) == 2
+    first_deep = json.loads(router.dual.deep.messages[0][1]["content"])
+    assert not any(o.get("tool") == "read_lines" for o in first_deep["observations"])
+    second_deep = json.loads(router.dual.deep.messages[1][1]["content"])
+    reads = [o for o in second_deep["observations"] if o.get("tool") == "read_lines"]
+    assert len(reads) == 1
+    errors = [o["error"] for o in second_deep["observations"] if "error" in o]
+    assert len(errors) == 1 and "failed full pytest verification" in errors[0]
+
+
+def test_read_lines_window_error_is_recoverable(tmp_path):
+    setup_repo(tmp_path)
+    read = {
+        "done": False,
+        "actions": [{"tool": "read_lines", "arguments": {"path": "pricing.py", "start": 1, "end": 300}}],
+    }
+    router = adapter([read, proposal("return sum(items)")])
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert result.rollbacks == 0 and result.requests == 2
+    assert result.observations[0]["result"] == {"step_error": "line window exceeds 201 lines"}
+    second = json.loads(router.dual.fast.messages[1][1]["content"])
+    assert second["observations"][-1]["result"]["step_error"] == "line window exceeds 201 lines"
+
+
+def test_reproducer_trace_tokens_include_fast_and_deep_calls(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    router = adapter(
+        ["not json", proposal("return sum(items)")],
+        [
+            {
+                "path": "tests/test_acceptance.py",
+                "content": "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n",
+            }
+        ],
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success and result.tokens == 90
+    with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
+        trace = sink.trace(result.run_id)
+    assert trace["totals"]["tokens"] == result.tokens
+    steps = [e for e in trace["events"] if e["directive"] == "MODEL_STEP"]
+    assert [e["tokens"] for e in steps] == [30, 30, 30]
+
+
+def test_reproducer_path_is_normalized_to_posix(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    content = "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n"
+    router = adapter(
+        [
+            {"path": "tests\\test_acceptance.py", "content": content},
+            proposal("return sum(items)"),
+        ]
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert router.dual.deep.calls == 0
+    context = json.loads(router.dual.fast.messages[1][1]["content"])
+    assert list(context["generated_reproducer"]) == ["tests/test_acceptance.py"]
+
+
+def test_rejected_reproducer_path_falls_back_to_deep_with_reason(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_existing.py").write_text("def test_existing():\n    assert True\n")
+    router = adapter(
+        [
+            {"path": "tests/test_existing.py", "content": "def test_existing():\n    assert True\n"},
+            proposal("return sum(items)"),
+        ],
+        [
+            {
+                "path": "tests/test_acceptance.py",
+                "content": "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n",
+            }
+        ],
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 1
+    feedback = router.dual.deep.messages[0][-1]["content"]
+    assert "reproducer must be a new tests/test_*.py file (got: tests/test_existing.py)" in feedback
+    context = json.loads(router.dual.deep.messages[0][1]["content"])
+    assert context["existing_tests"] == ["tests/test_existing.py"]
+
+
+def test_non_failing_reproducer_falls_back_to_deep(tmp_path):
+    (tmp_path / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    router = adapter(
+        [
+            {"path": "tests/test_passing.py", "content": "def test_passes():\n    assert True\n"},
+            proposal("return sum(items)"),
+        ],
+        [
+            {
+                "path": "tests/test_acceptance.py",
+                "content": "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n",
+            }
+        ],
+    )
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 1
+    feedback = router.dual.deep.messages[0][-1]["content"]
+    assert "acceptance baseline passed" in feedback
+
+
+def test_live_request_max_tokens_capped_at_4096(tmp_path):
+    setup_repo(tmp_path)
+    router = adapter([proposal("return sum(items)")])
+    router.accounting.max_tokens = 30000
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=30000)
+    assert result.success, result.as_dict()
+    assert router.dual.fast.kwargs[0]["max_tokens"] == 4096

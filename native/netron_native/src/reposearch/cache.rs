@@ -24,7 +24,18 @@ struct Cache {
 fn excluded(path: &Path) -> bool {
     path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy();
-        matches!(name.as_ref(), ".git" | ".netron" | "__pycache__" | "node_modules" | "target") || name.starts_with(".venv")
+        matches!(
+            name.as_ref(),
+            ".git"
+                | ".netron"
+                | "__pycache__"
+                | "node_modules"
+                | "target"
+                | "build"
+                | "dist"
+                | "htmlcov"
+        ) || name.starts_with(".venv")
+            || name.ends_with(".egg-info")
     })
 }
 
@@ -42,9 +53,10 @@ fn linked(metadata: &fs::Metadata) -> bool {
 
 fn ordinary(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if linked(&metadata) => {
-            Err(io::Error::new(io::ErrorKind::InvalidInput, "index links forbidden"))
-        }
+        Ok(metadata) if linked(&metadata) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "index links forbidden",
+        )),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -54,19 +66,26 @@ fn ordinary(path: &Path) -> io::Result<()> {
 fn save(path: &Path, data: &impl Serialize) -> io::Result<()> {
     ordinary(path)?;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     let encoded = serde_json::to_vec(data)?;
     file.write_all(&encoded)?;
     file.sync_all()?;
     drop(file);
     let result = fs::rename(&temp, path);
-    if result.is_err() { let _ = fs::remove_file(&temp); }
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
     result
 }
 
 struct Lock(PathBuf);
 impl Drop for Lock {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 pub fn index(root: &str, incremental: bool) -> io::Result<String> {
@@ -76,7 +95,12 @@ pub fn index(root: &str, incremental: bool) -> io::Result<String> {
     ordinary(&state)?;
     fs::create_dir_all(&state)?;
     let lock_path = state.join("native_writer.lock");
-    drop(OpenOptions::new().write(true).create_new(true).open(&lock_path)?);
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)?,
+    );
     let _lock = Lock(lock_path);
     let manifest = state.join("native_cache.json");
     ordinary(&manifest)?;
@@ -86,37 +110,83 @@ pub fn index(root: &str, incremental: bool) -> io::Result<String> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Cache::default(),
             Err(error) => return Err(error),
         }
-    } else { Cache::default() };
+    } else {
+        Cache::default()
+    };
     let paths: Vec<PathBuf> = WalkBuilder::new(&root)
-        .hidden(false).git_ignore(false).git_global(false).git_exclude(false)
-        .parents(false).ignore(false).follow_links(false)
-        .filter_entry({ let root = root.clone(); move |entry| {
-            entry.path().strip_prefix(&root).map(|p| !excluded(p)).unwrap_or(false)
-                && fs::symlink_metadata(entry.path()).map(|m| !linked(&m)).unwrap_or(false)
-        }})
-        .build().filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false)
-            && entry.path().extension().map(|s| s == "py").unwrap_or(false))
-        .map(|entry| entry.into_path()).collect();
-    let parsed: io::Result<Vec<(String, Entry)>> = paths.par_iter().map(|path| {
-        let relative = path.strip_prefix(&root)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
-            .to_string_lossy().replace('\\', "/");
-        let metadata = path.metadata()?;
-        let modified = metadata.modified()?.duration_since(UNIX_EPOCH)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        let stamp = [metadata.len(), modified.as_secs(), u64::from(modified.subsec_nanos())];
-        if previous.version == 1 {
-            if let Some(entry) = previous.files.get(&relative) {
-                if entry.stamp == stamp { return Ok((relative, entry.clone())); }
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .parents(false)
+        .ignore(false)
+        .follow_links(false)
+        .filter_entry({
+            let root = root.clone();
+            move |entry| {
+                entry
+                    .path()
+                    .strip_prefix(&root)
+                    .map(|p| !excluded(p))
+                    .unwrap_or(false)
+                    && fs::symlink_metadata(entry.path())
+                        .map(|m| !linked(&m))
+                        .unwrap_or(false)
             }
-        }
-        let source = String::from_utf8_lossy(&fs::read(path)?).into_owned();
-        let facts = ast_index::parse(&source)?;
-        Ok((relative, Entry { stamp, source, facts }))
-    }).collect();
-    let current = Cache { version: 1, files: parsed?.into_iter().collect() };
-    save(&state.join("native_imports.json"), &import_graph::imports(&current.files))?;
+        })
+        .build()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry.file_type().map(|t| t.is_file()).unwrap_or(false)
+                && entry.path().extension().map(|s| s == "py").unwrap_or(false)
+        })
+        .map(|entry| entry.into_path())
+        .collect();
+    let parsed: io::Result<Vec<(String, Entry)>> = paths
+        .par_iter()
+        .map(|path| {
+            let relative = path
+                .strip_prefix(&root)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let metadata = path.metadata()?;
+            let modified = metadata
+                .modified()?
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            let stamp = [
+                metadata.len(),
+                modified.as_secs(),
+                u64::from(modified.subsec_nanos()),
+            ];
+            if previous.version == 1 {
+                if let Some(entry) = previous.files.get(&relative) {
+                    if entry.stamp == stamp {
+                        return Ok((relative, entry.clone()));
+                    }
+                }
+            }
+            let source = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+            let facts = ast_index::parse(&source)?;
+            Ok((
+                relative,
+                Entry {
+                    stamp,
+                    source,
+                    facts,
+                },
+            ))
+        })
+        .collect();
+    let current = Cache {
+        version: 1,
+        files: parsed?.into_iter().collect(),
+    };
+    save(
+        &state.join("native_imports.json"),
+        &import_graph::imports(&current.files),
+    )?;
     save(&manifest, &current)?;
     Ok(serde_json::to_string(&current)?)
 }

@@ -23,7 +23,9 @@ pub struct Facts {
 }
 
 fn text(node: Node<'_>, source: &[u8]) -> String {
-    node.utf8_text(source).map(str::to_owned).unwrap_or_default()
+    node.utf8_text(source)
+        .map(str::to_owned)
+        .unwrap_or_default()
 }
 
 fn visit(node: Node<'_>, source: &[u8], facts: &mut Facts) {
@@ -32,20 +34,35 @@ fn visit(node: Node<'_>, source: &[u8], facts: &mut Facts) {
         "call" => {
             if let Some(function) = node.child_by_field_name("function") {
                 if matches!(function.kind(), "identifier" | "attribute") {
-                    let name: String = text(function, source).chars().filter(|c| !c.is_whitespace()).collect();
-                    if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
-                        facts.calls.push(Named { name, line_number: line });
+                    let name: String = text(function, source)
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    if name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                    {
+                        facts.calls.push(Named {
+                            name,
+                            line_number: line,
+                        });
                     }
                 }
             }
         }
         "function_definition" | "class_definition" => {
             if let Some(name) = node.child_by_field_name("name") {
-                facts.symbols.push(Named { name: text(name, source), line_number: line });
+                facts.symbols.push(Named {
+                    name: text(name, source),
+                    line_number: line,
+                });
             }
         }
         "import_statement" | "import_from_statement" | "future_import_statement" => {
-            facts.imports.push(Import { text: text(node, source), line_number: line });
+            facts.imports.push(Import {
+                text: text(node, source),
+                line_number: line,
+            });
         }
         _ => {}
     }
@@ -57,9 +74,11 @@ fn visit(node: Node<'_>, source: &[u8], facts: &mut Facts) {
 
 pub fn parse(source: &str) -> io::Result<Facts> {
     let mut parser = Parser::new();
-    parser.set_language(&tree_sitter_python::LANGUAGE.into())
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    let tree = parser.parse(source, None)
+    let tree = parser
+        .parse(source, None)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tree-sitter parse cancelled"))?;
     let mut facts = Facts::default();
     if tree.root_node().has_error() {
@@ -67,8 +86,14 @@ pub fn parse(source: &str) -> io::Result<Facts> {
     }
     facts.valid = true;
     visit(tree.root_node(), source.as_bytes(), &mut facts);
-    facts.calls.sort_by(|a, b| (a.line_number, &a.name).cmp(&(b.line_number, &b.name)));
-    facts.symbols.sort_by(|a, b| (a.line_number, &a.name).cmp(&(b.line_number, &b.name)));
-    facts.imports.sort_by(|a, b| (a.line_number, &a.text).cmp(&(b.line_number, &b.text)));
+    facts
+        .calls
+        .sort_by(|a, b| (a.line_number, &a.name).cmp(&(b.line_number, &b.name)));
+    facts
+        .symbols
+        .sort_by(|a, b| (a.line_number, &a.name).cmp(&(b.line_number, &b.name)));
+    facts
+        .imports
+        .sort_by(|a, b| (a.line_number, &a.text).cmp(&(b.line_number, &b.text)));
     Ok(facts)
 }

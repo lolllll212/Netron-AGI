@@ -14,11 +14,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 VERSION = 1
-EXCLUDED = {".git", ".netron", "__pycache__", "node_modules", "target"}
+EXCLUDED = {".git", ".netron", "__pycache__", "node_modules", "target", "build", "dist", "htmlcov"}
 
 
 def excluded(parts):
-    return any(p in EXCLUDED or p.startswith(".venv") for p in parts)
+    return any(p in EXCLUDED or p.startswith(".venv") or p.endswith(".egg-info") for p in parts)
 
 
 def tokens(text):

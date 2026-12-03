@@ -29,6 +29,8 @@ IGNORED_DIRS = {
     "node_modules",
     "build",
     "dist",
+    "htmlcov",
+    "target",
     ".mypy_cache",
     ".pytest_cache",
     ".ruff_cache",

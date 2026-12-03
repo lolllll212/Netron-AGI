@@ -13,7 +13,7 @@ class Tools:
 
     def read_lines(self, path, start=1, end=100):
         if not 1 <= start <= end or end - start > 200:
-            raise PolicyError("line window exceeds 201 lines")
+            return {"step_error": "line window exceeds 201 lines"}
         return "".join(self.firewall.path(path).read_text().splitlines(True)[start - 1 : end])[:16000]
 
     def search_repo(self, pattern):

@@ -38,6 +38,19 @@ def _explicit_paths(prompt):
     return found
 
 
+def _explicit_score(relative, explicit_paths):
+    lower_relative = relative.lower()
+    score = 0
+    for named in explicit_paths:
+        if lower_relative == named:
+            score = max(score, 1_000_000)
+        elif "/" not in named and Path(lower_relative).name == named:
+            score = max(score, 500_000)
+        elif lower_relative.endswith("/" + named):
+            score = max(score, 750_000)
+    return score
+
+
 def _word_match(word, text):
     # Treat punctuation/underscores as separators so ``cli`` never matches ``client``.
     return re.search(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", text.lower()) is not None
@@ -96,11 +109,14 @@ def localize(root, prompt, top_k=8, max_tests=8):
         for match in search_code(prompt, root):
             name = match["file_path"]
             search_scores[name] = search_scores.get(name, 0) + match["score"]
-    files, tests, explicit_sources = [], [], []
+    files, tests, explicit_sources, explicit_files = [], [], [], []
     for path in sorted(root.rglob("*.py")):
         relative = path.relative_to(root).as_posix()
         if _excluded(relative) or path.is_symlink():
             continue
+        explicit = _explicit_score(relative, explicit_paths)
+        if explicit:
+            explicit_files.append(relative)
         if path.name.startswith("test_") or path.name.endswith("_test.py"):
             tests.append(relative)
         elif path.name != "conftest.py":
@@ -112,15 +128,6 @@ def localize(root, prompt, top_k=8, max_tests=8):
             centrality = sum(
                 len(edges) for entity, edges in graph.edges.items() if entity.startswith(relative)
             )
-            explicit = 0
-            lower_relative = relative.lower()
-            for named in explicit_paths:
-                if lower_relative == named:
-                    explicit = max(explicit, 1_000_000)
-                elif "/" not in named and Path(lower_relative).name == named:
-                    explicit = max(explicit, 500_000)
-                elif lower_relative.endswith("/" + named):
-                    explicit = max(explicit, 750_000)
             if explicit:
                 explicit_sources.append(relative)
             search = search_scores.get(relative, 0)
@@ -163,4 +170,8 @@ def localize(root, prompt, top_k=8, max_tests=8):
         if score:
             scored_tests.append((score, test))
     related = [test for _, test in sorted(scored_tests, key=lambda item: (-item[0], item[1]))[:max_tests]]
-    return {"editable_paths": ranked, "test_targets": related}
+    return {
+        "editable_paths": ranked,
+        "test_targets": related,
+        "explicit_paths": sorted(explicit_files),
+    }

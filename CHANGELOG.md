@@ -14,7 +14,8 @@ All notable changes to this project are documented here. The format follows
 - Add opt-in `NETRON_REPOSEARCH=1` integration for scanning, localization and live
   signature source reuse; default offline behavior remains unchanged.
 - Add fallback/incremental/parity/cleanup tests and native Windows CI coverage.
-  Local Rust build and Windows execution remain unverified (no Rust toolchain).
+  Local Rust build, rustfmt and Windows native parity were verified with Rust
+  1.100.0 and maturin 1.16.0.
 
 ### Opt-in live orchestration and candidate memory (Phase 3)
 
@@ -26,6 +27,10 @@ All notable changes to this project are documented here. The format follows
   replay requires current frozen-contract full pytest and rollback on failure.
 - Keep scripted mode and all automated tests offline; document operational limits
   and pricing schema in [live solver usage](docs/live-solver.md).
+- Scope live reproducer synthesis to explicitly named files (or the top 3 ranked
+  files) under a 16,000-character cap with explicit truncation markers.
+- Report malformed reproducer replies with the parse error plus a bounded reply
+  preview, and allow one charged fast-to-deep fallback before aborting.
 
 ### Offline standalone solver (Phase 2)
 

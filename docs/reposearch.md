@@ -85,7 +85,9 @@ TemporaryDirectory cleanup. Native parity tests exercise all three modes when
 the extension is installed. The existing native CI matrix includes Linux and
 Windows and now runs `tests/test_reposearch.py` explicitly.
 
-This sandbox has no Rust compiler/Cargo. `maturin develop --release -m
-native/netron_native/Cargo.toml` was attempted and failed for that reason. Native
-build, rustfmt, performance and Windows execution remain **unverified locally**;
-Python fallback tests cannot establish native correctness or Windows lock safety.
+The native build was verified locally on Windows with Rust 1.100.0 and maturin
+1.16.0: `maturin develop --release -m native/netron_native/Cargo.toml` succeeded,
+`cargo fmt --check` passed, and the native parity tests exercised all three modes
+against the installed extension. Microbenchmark performance remains unmeasured
+locally; Python fallback tests alone cannot establish native correctness or
+Windows lock safety on other machines.
