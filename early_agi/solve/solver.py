@@ -14,7 +14,7 @@ from pathlib import Path
 from ..bridge.workspace import Workspace
 from ..core.cold_sink import ColdSink
 from .accounting import BudgetError
-from .contract import freeze
+from .contract import AcceptanceContract, digest, freeze, validate_baseline
 from .guardrails import Firewall, PolicyError, check_diff
 from .localizer import localize
 from .tools import Tools
@@ -118,6 +118,7 @@ def solve(
             baseline = {name: firewall.path(name).read_text() for name in firewall.editable}
             tools = Tools(firewall, baseline, max_diff_lines, timeout_s)
             pristine = Workspace(root).files()
+            target_hashes = tuple((name, digest(root / name)) for name in targets)
             existing = tools.run_verification(targets) if targets else {"passed": True}
             generated = []
             if existing["passed"] is True:
@@ -141,10 +142,16 @@ def solve(
                 contract = freeze(root, generated, "generated_reproducer", timeout_s)
                 targets = list(dict.fromkeys([*targets, name]))
             else:
-                contract = freeze(root, targets, "existing_test", timeout_s)
+                validate_baseline(existing, timeout_s)
+                contract = freeze(
+                    root,
+                    targets,
+                    "existing_test",
+                    timeout_s,
+                    result=existing,
+                    hashes=target_hashes,
+                )
             # Freeze every regression target too, even if not acceptance origin.
-            from .contract import AcceptanceContract, digest
-
             contract = AcceptanceContract(contract.provenance, tuple((n, digest(root / n)) for n in targets))
             firewall.frozen.update(targets)
             result.contract_provenance = contract.provenance
@@ -152,6 +159,14 @@ def solve(
             attempt_snapshot = Workspace(root).files()
             if {n: v for n, v in attempt_snapshot.items() if n not in generated} != pristine:
                 raise PolicyError("baseline verification modified the repository")
+            baseline_context = None
+            if existing.get("passed") is False:
+                baseline_context = {
+                    "assertion": existing.get("assertion"),
+                    "constraint": existing.get("constraint"),
+                    "stdout": existing.get("stdout", ""),
+                    "stderr": existing.get("stderr", ""),
+                }
             recalled = memory.recall(prompt, baseline) if memory else []
             replay_pending = bool(recalled)
             for attempt in range(max_attempts + int(replay_pending)):
@@ -167,11 +182,14 @@ def solve(
                         if len(recalled) > max_steps:
                             raise PolicyError("candidate exceeds step limit")
                         for hunk in recalled:
-                            tools.apply_hunk(**hunk)
+                            replay = tools.apply_hunk(**hunk)
+                            if replay.get("step_error"):
+                                raise PolicyError(replay["step_error"])
                         done = True
                         if memory:
                             memory.event("RECALL_SINK", candidate=True)
 
+                    consecutive_noop = 0
                     for _ in range(0 if replaying else max_steps):
                         if time.monotonic() > deadline:
                             raise PolicyError("task time budget exceeded")
@@ -179,14 +197,14 @@ def solve(
                             raise PolicyError("token/request budget exhausted")
                         if not live:
                             result.requests += 1
-                        response = router.next(
-                            {
-                                "prompt": prompt,
-                                "localization": localized,
-                                "observations": result.observations[-20:],
-                            },
-                            max_tokens - result.tokens,
-                        )
+                        context = {
+                            "prompt": prompt,
+                            "localization": localized,
+                            "observations": result.observations[-20:],
+                        }
+                        if baseline_context:
+                            context["baseline"] = baseline_context
+                        response = router.next(context, max_tokens - result.tokens)
                         usage = response.get("tokens")
                         if type(usage) is not int or usage < 0:
                             raise PolicyError("router must declare nonnegative token usage")
@@ -194,28 +212,71 @@ def solve(
                             result.tokens += usage
                         if result.tokens > max_tokens:
                             raise PolicyError("token budget exceeded")
+                        step_error = response.get("step_error")
+                        if step_error is not None and not isinstance(step_error, str):
+                            step_error = str(step_error)
                         if memory:
                             memory.event(
                                 "MODEL_STEP",
                                 tier=getattr(router, "tier", "script"),
                                 tokens=usage,
-                                step_error=response.get("step_error"),
+                                step_error=step_error,
                             )
                         actions = response.get("actions", [])
                         if not isinstance(actions, list) or len(actions) > 1:
                             raise PolicyError("one tool action per step required")
-                        for action in actions:
-                            name = action.get("tool")
-                            if name not in {"read_lines", "search_repo", "apply_hunk", "run_verification"}:
-                                raise PolicyError("tool not allowed")
-                            try:
-                                observation = getattr(tools, name)(**action.get("arguments", {}))
-                            except (TypeError, KeyError) as exc:
-                                if not live:
-                                    raise
-                                observation = {"step_error": f"invalid tool arguments: {type(exc).__name__}"}
-                            result.observations.append({"tool": name, "result": observation})
-                        if response.get("done"):
+                        problem = step_error
+                        step_failed = bool(step_error)
+                        if step_error:
+                            # Surface the parse/schema failure to the next prompt so
+                            # consecutive requests are never byte-identical.
+                            result.observations.append({"step_error": step_error})
+                            consecutive_noop += 1
+                        elif not actions and not response.get("done"):
+                            problem = "no-op step: return one tool action or set done true"
+                            result.observations.append({"step_error": problem})
+                            consecutive_noop += 1
+                        else:
+                            consecutive_noop = 0
+                            for action in actions:
+                                name = action.get("tool")
+                                if name not in {
+                                    "read_lines",
+                                    "search_repo",
+                                    "apply_hunk",
+                                    "run_verification",
+                                }:
+                                    raise PolicyError("tool not allowed")
+                                try:
+                                    observation = getattr(tools, name)(**action.get("arguments", {}))
+                                except (TypeError, KeyError) as exc:
+                                    if not live:
+                                        raise
+                                    observation = {
+                                        "step_error": f"invalid tool arguments: {type(exc).__name__}"
+                                    }
+                                entry = {"tool": name, "result": observation}
+                                if name == "read_lines" and isinstance(observation, str):
+                                    arguments = action.get("arguments", {})
+                                    entry.update(
+                                        path=arguments.get("path"),
+                                        start=arguments.get("start", 1),
+                                        end=arguments.get("end", 100),
+                                    )
+                                result.observations.append(entry)
+                                if isinstance(observation, dict) and observation.get("step_error"):
+                                    # Recoverable tool miss (for example a hunk that
+                                    # does not match); feed it back but count it.
+                                    problem = observation["step_error"]
+                                    step_failed = True
+                                    consecutive_noop += 1
+                                else:
+                                    consecutive_noop = 0
+                        # Two failures in a row without progress abort the attempt;
+                        # the rollback path escalates the Gauge coordinate.
+                        if consecutive_noop >= 2:
+                            raise PolicyError(f"two consecutive malformed/no-op steps: {problem}")
+                        if response.get("done") and not step_failed:
                             done = True
                             break
                     if not done:
@@ -324,7 +385,9 @@ def solve(
 def main(argv=None):
     import argparse
 
-    parser = argparse.ArgumentParser(description="Offline scripted solver; no provider calls")
+    parser = argparse.ArgumentParser(
+        description="Repository solver: deterministic --script offline mode or --live provider mode"
+    )
     parser.add_argument("prompt")
     parser.add_argument("--repo", default=".")
     routing = parser.add_mutually_exclusive_group(required=True)

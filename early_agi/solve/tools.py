@@ -31,7 +31,7 @@ class Tools:
         target = self.firewall.path(path, write=True)
         original = target.read_text()
         if not search_block or original.count(search_block) != 1:
-            raise PolicyError("hunk must match exactly once")
+            return {"step_error": "hunk must match exactly once"}
         changed = original.replace(search_block, replace_block, 1)
         if target.suffix == ".py":
             ast.parse(changed)

@@ -11,9 +11,9 @@ class PolicyError(ValueError):
 class Firewall:
     def __init__(self, root, editable, frozen=(), allow_tests=()):
         self.root = Path(root).resolve()
-        self.editable = set(editable)
-        self.frozen = set(frozen)
-        self.allow_tests = set(allow_tests)
+        self.editable = {Path(name).as_posix() for name in editable}
+        self.frozen = {Path(name).as_posix() for name in frozen}
+        self.allow_tests = {Path(name).as_posix() for name in allow_tests}
 
     def path(self, name, write=False):
         raw = Path(name)
@@ -35,17 +35,14 @@ class Firewall:
         ):
             raise PolicyError("protected path")
         if write:
+            key = raw.as_posix()
             test = (
                 "tests" in raw.parts
                 or raw.name.startswith("test_")
                 or raw.name.endswith("_test.py")
                 or raw.name == "conftest.py"
             )
-            if (
-                str(raw) in self.frozen
-                or (test and str(raw) not in self.allow_tests)
-                or str(raw) not in self.editable
-            ):
+            if key in self.frozen or (test and key not in self.allow_tests) or key not in self.editable:
                 raise PolicyError("immutable test or nonlocalized path")
         return target
 

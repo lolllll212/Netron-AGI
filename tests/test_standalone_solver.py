@@ -45,6 +45,103 @@ def test_localizes_without_fixture_hints(tmp_path):
     assert result["test_targets"] == ["tests/test_pricing.py"]
 
 
+def test_localizer_ignores_build_and_packaging_directories(tmp_path):
+    root = repo(tmp_path)
+    ignored = (
+        "build/lib/pricing.py",
+        "dist/pricing.py",
+        "htmlcov/pricing.py",
+        "pricing.egg-info/pricing.py",
+    )
+    for relative in ignored:
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def total(items):\n    return sum(items) + 99\n")
+    result = localize(root, "fix pricing total items extra charge")
+    assert result["editable_paths"][0] == "pricing.py"
+    assert all(relative not in result["editable_paths"] for relative in ignored)
+
+
+def test_localizer_prioritizes_explicit_file_paths(tmp_path):
+    root = repo(tmp_path)
+    target = root / "tools/time_worker_pool.py"
+    target.parent.mkdir()
+    target.write_text("def run():\n    return 1\n")
+    (root / "worker_pool.py").write_text(
+        "def run():\n    # time worker pool time worker pool time worker pool\n    return 2\n"
+    )
+    result = localize(root, "fix tools/time_worker_pool.py; worker pool hangs")
+    assert result["editable_paths"][0] == "tools/time_worker_pool.py"
+
+
+def test_generic_cli_stem_does_not_match_client_tests(tmp_path):
+    (tmp_path / "cli.py").write_text("def main():\n    return 0\n")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_client.py").write_text(
+        "client = 'client'\ndef test_client():\n    assert client\n"
+    )
+    result = localize(tmp_path, "fix cli main")
+    assert result["editable_paths"][0] == "cli.py"
+    assert "tests/test_client.py" not in result["test_targets"]
+    (tmp_path / "tests/test_cli.py").write_text(
+        "from cli import main\ndef test_main():\n    assert main() == 0\n"
+    )
+    result = localize(tmp_path, "fix cli main")
+    assert result["test_targets"] == ["tests/test_cli.py"]
+
+
+def test_baseline_timeout_surfaces_without_second_run(tmp_path, monkeypatch):
+    root = repo(tmp_path)
+    calls = []
+
+    def timed_out(*args, **kwargs):
+        calls.append(args)
+        return {
+            "returncode": None,
+            "passed": None,
+            "stdout": "",
+            "stderr": "pytest timed out after 1s",
+            "verification_mode": "pytest_full",
+        }
+
+    monkeypatch.setattr("early_agi.solve.tools.run_pytest", timed_out)
+    monkeypatch.setattr("early_agi.solve.contract.run_pytest", timed_out)
+    result = solve(
+        root,
+        "fix pricing total",
+        ScriptedRouter([action("return sum(items)")]),
+        timeout_s=1,
+    )
+    assert not result.success
+    assert "timed out" in result.error.lower()
+    assert "collection" not in result.error.lower()
+    assert len(calls) == 1
+
+
+def test_failing_baseline_is_not_run_twice(tmp_path, monkeypatch):
+    from early_agi.solve import contract as contract_module
+    from early_agi.solve import tools as tools_module
+
+    root = repo(tmp_path)
+    calls = []
+    real_contract, real_tools = contract_module.run_pytest, tools_module.run_pytest
+
+    def contract_pytest(*args, **kwargs):
+        calls.append("contract")
+        return real_contract(*args, **kwargs)
+
+    def tools_pytest(*args, **kwargs):
+        calls.append("tools")
+        return real_tools(*args, **kwargs)
+
+    monkeypatch.setattr(contract_module, "run_pytest", contract_pytest)
+    monkeypatch.setattr(tools_module, "run_pytest", tools_pytest)
+    result = solve(root, "fix pricing total", ScriptedRouter([action("return sum(items)")]))
+    assert result.success, result.as_dict()
+    assert calls.count("tools") == 2
+    assert "contract" not in calls
+
+
 @pytest.mark.parametrize("apply", [False, True])
 def test_failed_attempt_rolls_back_then_full_pytest_succeeds(tmp_path, apply):
     root = repo(tmp_path)
@@ -115,6 +212,14 @@ def test_firewall_and_frozen_hashes(tmp_path):
     (root / "tests/test_pricing.py").write_text("def test_cheat(): pass\n")
     with pytest.raises(PolicyError, match="changed"):
         contract.verify_frozen(root)
+
+
+def test_firewall_localizes_nested_paths_portably(tmp_path):
+    root = repo(tmp_path)
+    (root / "pkg").mkdir()
+    (root / "pkg" / "pricing.py").write_text("def total(items):\n    return sum(items) + 1\n")
+    guard = Firewall(root, ["pkg/pricing.py"])
+    assert guard.path("pkg/pricing.py", write=True) == (root / "pkg" / "pricing.py").resolve()
 
 
 def test_drift_aborts_apply(tmp_path):

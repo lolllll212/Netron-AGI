@@ -25,9 +25,11 @@ class FakeClient:
     def __init__(self, model, answers, usage=USAGE):
         self.model, self.answers, self.usage = model, iter(answers), usage
         self.calls = 0
+        self.messages = []
 
     def chat(self, messages, **kwargs):
         self.calls += 1
+        self.messages.append(messages)
         answer = next(self.answers)
         text = answer if isinstance(answer, str) else json.dumps(answer)
         return LLMReply(
@@ -119,12 +121,79 @@ def test_complete_tokens_without_pricing_cost_unknown(tmp_path):
     assert result.success and result.cost_usd is None and result.cost_status == "unknown"
 
 
-def test_malformed_bounded_retry_charged(tmp_path):
+def test_malformed_reply_feedback_and_two_step_escalation(tmp_path):
     setup_repo(tmp_path)
-    router = adapter(["not json", {"actions": [None]}, proposal("return sum(items)")])
+    router = adapter(
+        ["not json", {"actions": [{"tool": "bogus", "arguments": {}}]}],
+        [proposal("return sum(items)")],
+    )
     result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
-    assert result.success and result.requests == 3 and result.tokens == 90
-    assert router.dual.deep.calls == 0
+    assert result.success, result.as_dict()
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 1
+    assert result.requests == 3 and result.tokens == 90 and result.rollbacks == 1
+    first, second = (json.loads(call[1]["content"]) for call in router.dual.fast.messages)
+    assert first != second
+    assert first["observations"] == []
+    assert second["observations"][-1]["step_error"].startswith("malformed model tool/JSON response")
+    assert first["baseline"]["assertion"]
+    deep_prompt = json.loads(router.dual.deep.messages[0][1]["content"])
+    errors = [o["step_error"] for o in deep_prompt["observations"] if "step_error" in o]
+    assert len(errors) == 2
+    assert "malformed tool actions" in errors[1]
+    with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
+        directives = [e["directive"] for e in sink.trace(result.run_id)["events"]]
+    assert "RECALL_SINK" in directives and "SHIFT_COORDINATE" in directives
+
+
+def test_recoverable_hunk_miss_feeds_back_without_rollback(tmp_path):
+    setup_repo(tmp_path)
+    miss = {
+        "done": False,
+        "actions": [
+            {
+                "tool": "apply_hunk",
+                "arguments": {
+                    "path": "pricing.py",
+                    "search_block": "missing block",
+                    "replace_block": "return sum(items)",
+                },
+            }
+        ],
+    }
+    router = adapter([miss, proposal("return sum(items)")])
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success, result.as_dict()
+    assert result.rollbacks == 0 and result.requests == 2
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 0
+    assert result.observations[0]["result"] == {"step_error": "hunk must match exactly once"}
+    second = json.loads(router.dual.fast.messages[1][1]["content"])
+    assert second["observations"][-1]["result"]["step_error"] == "hunk must match exactly once"
+
+
+def test_apply_hunk_and_done_in_one_turn(tmp_path):
+    setup_repo(tmp_path)
+    router = adapter([proposal("return sum(items)")])
+    result = solve(tmp_path, "fix pricing total", router, apply=True, max_tokens=20000)
+    assert result.success and result.applied, result.as_dict()
+    assert router.dual.fast.calls == 1 and result.requests == 1 and result.rollbacks == 0
+    assert "+ 1" not in (tmp_path / "pricing.py").read_text()
+
+
+def test_trace_tokens_and_rollbacks_match_result(tmp_path):
+    setup_repo(tmp_path)
+    router = adapter([proposal("return 0")], [proposal("return sum(items)")])
+    result = solve(tmp_path, "fix pricing total", router, max_tokens=20000)
+    assert result.success and result.rollbacks == 1
+    with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
+        trace = sink.trace(result.run_id)
+    steps = [e for e in trace["events"] if e["directive"] == "MODEL_STEP"]
+    assert sum(e["tokens"] for e in steps) == result.tokens
+    assert trace["totals"]["tokens"] == result.tokens
+    assert trace["totals"]["rollbacks"] == result.rollbacks
+    rollback_events = [e for e in trace["events"] if e["directive"] == "ROLLBACK"]
+    recall_events = [e for e in trace["events"] if e["directive"] == "RECALL_SINK"]
+    assert len(rollback_events) == 1 and rollback_events[0]["rollback"] is True
+    assert recall_events and all(e["rollback"] is False for e in recall_events)
 
 
 def test_reflex_reverified_and_poison_rolled_back(tmp_path):

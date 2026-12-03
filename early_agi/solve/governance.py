@@ -18,7 +18,7 @@ class SolveGovernance:
         self.memory.event(directive, **details)
 
     def failed(self, adapter, tokens):
-        self.event("RECALL_SINK", rollback=True)
+        self.event("RECALL_SINK", rollback=False)
         eta, directive = self.vm.kernel.governor.evaluate(
             0.0, CognitiveStepCost(discarded_tokens=tokens, tool_cost=1), EntanglementReport(0, 0, 1, False)
         )
