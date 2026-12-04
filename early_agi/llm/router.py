@@ -255,7 +255,10 @@ class DualTierRouter:
         return cls(
             fast,
             deep,
-            directive_pool=DirectivePool(getattr(settings, "directive_path", ":memory:")),
+            directive_pool=DirectivePool(
+                getattr(settings, "directive_path", ":memory:"),
+                use_decc=(getattr(settings, "learning_mode", "legacy") == "decc"),
+            ),
         )
 
     def execute(self, brief: Mapping[str, Any]) -> TurnProposal:

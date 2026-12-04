@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..decc import DeccHubRouter
+
 __all__ = [
     "AdaptationDirective",
     "DirectivePool",
@@ -40,8 +42,17 @@ class AdaptationDirective:
 class DirectivePool:
     """Small SQLite-backed, locally evolved pool of adaptation directives."""
 
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str = ":memory:",
+        *,
+        use_decc: bool = False,
+        decc_config: Any = None,
+    ) -> None:
         self.db_path = str(db_path)
+        self.use_decc = bool(use_decc)
+        self._decc_config = decc_config
+        self._router: DeccHubRouter | None = DeccHubRouter(config=decc_config) if self.use_decc else None
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -64,6 +75,28 @@ class DirectivePool:
         if not self.conn.execute("SELECT 1 FROM directives LIMIT 1").fetchone():
             for directive in self._seed():
                 self._insert(directive)
+        if self.use_decc:
+            self._sync_decc()
+
+    def _sync_decc(self) -> list[sqlite3.Row]:
+        rows = list(
+            self.conn.execute(
+                "SELECT * FROM directives WHERE active = 1 ORDER BY directive_id ASC"
+            ).fetchall()
+        )
+        if not rows:
+            rows = list(self.conn.execute("SELECT * FROM directives ORDER BY directive_id ASC").fetchall())
+        if self._router is not None and rows:
+            conductances = {
+                str(r["directive_id"]): max(0.15, min(0.95, 0.5 + 0.2 * float(r["score"]))) for r in rows
+            }
+            importances = {str(r["directive_id"]): max(0.0, float(r["trials"]) * 0.05) for r in rows}
+            self._router.ensure_arms(
+                [str(r["directive_id"]) for r in rows],
+                conductances=conductances,
+                importances=importances,
+            )
+        return rows
 
     @staticmethod
     def _seed() -> tuple[AdaptationDirective, ...]:
@@ -91,7 +124,36 @@ class DirectivePool:
         )
         self.conn.commit()
 
-    def active(self) -> AdaptationDirective:
+    def active(
+        self,
+        *,
+        truncation_error: float = 0.0,
+        exploration: bool = False,
+    ) -> AdaptationDirective:
+        if self.use_decc and self._router is not None:
+            rows = self._sync_decc()
+            row_by_id = {str(r["directive_id"]): r for r in rows}
+            candidate_ids = list(row_by_id.keys())
+            if exploration:
+                chosen_id, _, _, _ = self._router.select(
+                    candidate_ids,
+                    truncation_error=truncation_error,
+                    exploration=True,
+                )
+                if chosen_id in row_by_id:
+                    return self._from_row(row_by_id[chosen_id])
+            probs, _, _ = self._router.probabilities(candidate_ids, truncation_error=truncation_error)
+            if probs and rows:
+                best_row = max(
+                    rows,
+                    key=lambda r: (
+                        round(probs.get(str(r["directive_id"]), 0.0), 9),
+                        float(r["held_out_score"]),
+                        float(r["score"]),
+                        int(r["trials"]),
+                    ),
+                )
+                return self._from_row(best_row)
         row = self.conn.execute(
             """SELECT * FROM directives WHERE active = 1
                ORDER BY held_out_score DESC, score DESC, trials DESC, directive_id ASC LIMIT 1"""
@@ -119,8 +181,16 @@ class DirectivePool:
         sql += " ORDER BY directive_id"
         return [self._from_row(row) for row in self.conn.execute(sql).fetchall()]
 
-    def record(self, directive_id: str, eta_cog: float, *, held_out: bool = False) -> None:
-        """Blend a post-adaptation score into the directive's running mean."""
+    def record(
+        self,
+        directive_id: str,
+        eta_cog: float,
+        *,
+        held_out: bool = False,
+        surprise: float | None = None,
+        truncation_error: float = 0.0,
+    ) -> None:
+        """Blend a post-adaptation score into the directive's running mean and update DECC."""
         row = self.conn.execute(
             "SELECT trials, score, held_out_score FROM directives WHERE directive_id = ?",
             (directive_id,),
@@ -128,9 +198,9 @@ class DirectivePool:
         if row is None:
             return
         trials = int(row["trials"])
-        score = float(row["score"])
+        prev_score = float(row["score"])
         held_out_score = float(row["held_out_score"])
-        score = (score * trials + float(eta_cog)) / (trials + 1)
+        score = (prev_score * trials + float(eta_cog)) / (trials + 1)
         if held_out:
             held_out_score = (held_out_score * trials + float(eta_cog)) / (trials + 1)
         self.conn.execute(
@@ -139,6 +209,37 @@ class DirectivePool:
             (score, held_out_score, trials + 1, directive_id),
         )
         self.conn.commit()
+        if self.use_decc and self._router is not None:
+            baseline = max(0.05, prev_score) if trials > 0 else 0.25
+            eta_val = float(eta_cog)
+            if surprise is not None:
+                surp = max(0.0, float(surprise))
+            elif eta_val <= 0.0 or eta_val < baseline * 0.75:
+                surp = max(0.25, baseline - eta_val)
+            else:
+                surp = 0.0
+            reward = 0.0 if (surp > 0.0 or eta_val <= 0.0) else min(2.0, eta_val)
+            self._router.observe(
+                directive_id,
+                reward=reward,
+                surprise=surp,
+                truncation_error=truncation_error,
+            )
+
+    def decc_probabilities(self, truncation_error: float = 0.0) -> dict[str, float]:
+        if not self.use_decc or self._router is None:
+            return {}
+        rows = self._sync_decc()
+        probs, _, _ = self._router.probabilities(
+            [str(r["directive_id"]) for r in rows],
+            truncation_error=truncation_error,
+        )
+        return probs
+
+    def decc_state(self) -> dict[str, Any] | None:
+        if not self.use_decc or self._router is None:
+            return None
+        return self._router.node_state()
 
     def evolve(self, *, retained: int = 3) -> dict[str, Any]:
         """Mutate leading directives and retain the best held-out variants."""
@@ -191,6 +292,8 @@ class DirectivePool:
             "UPDATE directives SET active = 1 WHERE directive_id = ?", [(item,) for item in active_ids]
         )
         self.conn.commit()
+        if self.use_decc:
+            self._sync_decc()
         best = max(mutations, key=lambda item: item[1], default=None)
         return {
             "generation": generation + 1,

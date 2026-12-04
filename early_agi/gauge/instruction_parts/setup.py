@@ -40,13 +40,99 @@ class _SetupOps:
         """Refresh the coupling matrix without advancing the governor."""
         scanner = RepoScanner(self.vm.root, max_files=self.vm.settings.max_files)
         graph = scanner.scan()
-        constraints = [
-            Constraint(id=f"manifold:{name}", paths=(".",)) for name in self.execution.manifolds
-        ] or [Constraint(id="gauge:workspace", paths=(".",))]
+        constraints = self._workspace_constraints(graph)
         coupling = graph.coupling(constraints)
         self.execution.coupling_matrix = np.asarray(coupling.matrix, dtype=np.float64)
         self.execution.coupling_fingerprint = matrix_fingerprint(self.execution.coupling_matrix)
         return self.execution.coupling_matrix
+
+    def _workspace_constraints(self, graph: Any) -> list[Constraint]:
+        """Partition constraints across the active task frontier so S_SVD is informative."""
+        if len(self.execution.manifolds) > 1:
+            return [Constraint(id=f"manifold:{name}", paths=(".",)) for name in self.execution.manifolds]
+        modules = sorted(graph.modules)
+        if len(modules) <= 1:
+            return [Constraint(id=f"manifold:{name}", paths=(".",)) for name in self.execution.manifolds] or [
+                Constraint(id="gauge:workspace", paths=(".",))
+            ]
+
+        constraints: list[Constraint] = []
+        covered_modules: set[str] = set()
+        targets = [str(item) for item in self.execution.state.targets if str(item) in graph.modules]
+        if not targets:
+            targets = [
+                path
+                for path in modules
+                if path.rsplit("/", 1)[-1].startswith("test_") or path.endswith("_test.py")
+            ]
+        # Scope leading columns to active test targets and their direct dependency frontier.
+        for target in targets[:6]:
+            frontier_paths = {target}
+            frontier_entities: set[str] = {target}
+            info = graph.modules.get(target)
+            if info is not None:
+                frontier_paths.update(info.imports)
+                frontier_entities.update(info.functions)
+            for caller, targets_map in graph.edges.items():
+                if caller == target or caller.startswith(target + "::"):
+                    for dep in targets_map:
+                        frontier_entities.add(dep)
+                        frontier_paths.add(dep.split("::", 1)[0])
+            constraints.append(
+                Constraint(
+                    id=f"frontier:{target}",
+                    kind="frontier",
+                    paths=tuple(sorted(frontier_paths)),
+                    entities=tuple(sorted(frontier_entities)),
+                    description="active test target frontier",
+                )
+            )
+            covered_modules.update(frontier_paths)
+
+        # Add failing distilled-constraint module slices when present.
+        for raw_constraint in self.execution.distilled_constraints:
+            for mod in modules:
+                stem = mod[:-3].rsplit("/", 1)[-1]
+                if (
+                    stem
+                    and stem in str(raw_constraint)
+                    and mod not in covered_modules
+                    and len(constraints) < 10
+                ):
+                    constraints.append(
+                        Constraint(
+                            id=f"distilled:{mod}",
+                            kind="frontier",
+                            paths=(mod,),
+                            description="distilled gate failure frontier",
+                        )
+                    )
+                    covered_modules.add(mod)
+
+        # Partition remaining production modules by subpackage/module prefix so
+        # unrelated subsystems occupy distinct columns up to a bounded cap.
+        buckets: dict[str, list[str]] = {}
+        for mod in modules:
+            if mod in covered_modules and len(constraints) >= 2:
+                continue
+            prefix = mod.split("/", 1)[0] if "/" in mod else mod
+            buckets.setdefault(prefix, []).append(mod)
+        for prefix in sorted(buckets):
+            if len(constraints) >= 12:
+                break
+            constraints.append(
+                Constraint(
+                    id=f"module:{prefix}",
+                    kind="module",
+                    paths=tuple(sorted(buckets[prefix])),
+                    description="workspace module partition",
+                )
+            )
+        if len(constraints) < 2:
+            constraints = [
+                Constraint(id=f"module:{mod}", kind="module", paths=(mod,)) for mod in modules[:12]
+            ]
+        return constraints
 
     @staticmethod
     def _motif_counts(execution: Any) -> tuple[int, int, int, int]:

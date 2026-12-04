@@ -157,6 +157,7 @@ def solve(
     timeout_s=30,
     task_timeout_s=300,
     learn=False,
+    settings=None,
 ):
     result = SolveResult()
     for value in (max_attempts, max_steps, max_tokens, max_requests, max_diff_lines):
@@ -181,7 +182,7 @@ def solve(
     if live:
         from .governance import SolveGovernance
 
-        governance = SolveGovernance(workspace.root, memory)
+        governance = SolveGovernance(workspace.root, memory, settings=settings)
         # Solver task caps always override a more permissive adapter config.
         router.accounting.max_tokens = min(router.accounting.max_tokens, max_tokens)
         router.accounting.max_requests = min(router.accounting.max_requests, max_requests)
@@ -529,8 +530,24 @@ def main(argv=None):
     parser.add_argument(
         "--timeout", type=float, default=60.0, help="per-verification pytest timeout in seconds"
     )
+    parser.add_argument(
+        "--learning-mode",
+        choices=("legacy", "phase1", "decc"),
+        default=None,
+        help="adaptation/routing mode (default: EARLY_AGI_LEARNING_MODE / EARLY_AGI_MODE or legacy)",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    from dataclasses import replace
+
+    from ..config import Settings
+    from ..core.adaptation.directives import DirectivePool
+
+    cli_settings = Settings.from_env(load_dotenv=True)
+    if args.learning_mode is not None:
+        cli_settings = replace(cli_settings, learning_mode=args.learning_mode)
+        cli_settings.validate()
+    directive_pool = None
     repo = Path(args.repo)
     if repo.is_symlink() or not repo.is_dir():
         print(
@@ -564,19 +581,33 @@ def main(argv=None):
                 prices,
                 args.max_cost_usd,
             )
+            directive_pool = DirectivePool(
+                cli_settings.directive_path,
+                use_decc=(cli_settings.learning_mode == "decc"),
+            )
+            api_key = (
+                os.environ.get("OPENAI_API_KEY")
+                or os.environ.get("EARLY_AGI_API_KEY")
+                or os.environ.get("NVIDIA_API_KEY")
+                or cli_settings.api_key
+                or ""
+            )
             dual = DualTierRouter(
                 *[
                     OpenAICompatibleClient(
                         model,
                         base_url=args.base_url,
-                        api_key=os.environ.get("OPENAI_API_KEY", ""),
+                        api_key=api_key,
                         max_retries=0,
                     )
                     for model in (args.fast_model, args.deep_model)
-                ]
+                ],
+                directive_pool=directive_pool,
             )
             router = LiveAdapter(dual, ledger)
         except (ValueError, OSError) as exc:
+            if directive_pool is not None:
+                directive_pool.close()
             print(
                 json.dumps({"success": False, "error": str(exc), "cost_usd": None, "cost_status": "unknown"})
             )
@@ -586,17 +617,22 @@ def main(argv=None):
             parser.error("pricing/cost caps require --live")
         script = json.loads(Path(args.script).read_text())
         router = ScriptedRouter(script["responses"], script.get("reproducer"))
-    result = solve(
-        args.repo,
-        args.prompt,
-        router,
-        apply=args.apply,
-        max_attempts=args.max_attempts,
-        max_steps=args.max_steps,
-        max_tokens=args.max_tokens,
-        max_requests=args.max_requests,
-        timeout_s=args.timeout,
-    )
+    try:
+        result = solve(
+            args.repo,
+            args.prompt,
+            router,
+            apply=args.apply,
+            max_attempts=args.max_attempts,
+            max_steps=args.max_steps,
+            max_tokens=args.max_tokens,
+            max_requests=args.max_requests,
+            timeout_s=args.timeout,
+            settings=cli_settings,
+        )
+    finally:
+        if directive_pool is not None:
+            directive_pool.close()
     print(
         json.dumps(result.as_dict(), indent=2)
         if args.json

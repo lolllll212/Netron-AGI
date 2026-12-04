@@ -16,6 +16,7 @@ from typing import Any
 
 __all__ = [
     "NATIVE_AVAILABLE",
+    "create_decc_graph",
     "hash_workspace_files",
     "index_repo",
     "python_hash_workspace_files",
@@ -513,6 +514,47 @@ def search_code(query, root, mode="fts", limit=20):
             return json.loads(_native_impl.reposearch_bm25(json.dumps(documents), terms))
 
     return search(query, root, mode, limit, scorer)
+
+
+def create_decc_graph(
+    row_ptr,
+    col_dst,
+    logit,
+    conductance,
+    importance=None,
+    eligibility=None,
+    node_temp=None,
+    config=None,
+    *,
+    force_python: bool = False,
+):
+    """Create a resident C99 CSR DeccGraph or its exact pure-Python fallback."""
+    if not force_python and NATIVE_AVAILABLE and hasattr(_native_impl, "DeccGraph"):
+        cfg_dict = (
+            config.as_dict() if hasattr(config, "as_dict") else (dict(config) if config is not None else None)
+        )
+        return _native_impl.DeccGraph(
+            [int(x) for x in row_ptr],
+            [int(x) for x in col_dst],
+            [float(x) for x in logit],
+            [float(x) for x in conductance],
+            [float(x) for x in importance] if importance is not None else None,
+            [float(x) for x in eligibility] if eligibility is not None else None,
+            [float(x) for x in node_temp] if node_temp is not None else None,
+            cfg_dict,
+        )
+    from .core.decc import PyDeccGraph
+
+    return PyDeccGraph(
+        row_ptr,
+        col_dst,
+        logit,
+        conductance,
+        importance=importance,
+        eligibility=eligibility,
+        node_temp=node_temp,
+        config=config,
+    )
 
 
 def python_search_imports(module, root):

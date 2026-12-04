@@ -103,8 +103,18 @@ def consolidate(sink_path, *, user_id=None, agent_id=None, min_eta=0.15, min_sup
                 payload = dict(record.payload) if isinstance(record.payload, dict) else {}
                 new_chains = new_chains or record.kind == "gauge_op_chain"
                 if record.kind in {"uv_state", "gauge_collapse"}:
-                    # Native green crystallizations are completed observations.
-                    payload["completed"] = payload.get("directive") == "CRYSTALLIZE"
+                    gates = payload.get("gates", {})
+                    all_green = (
+                        isinstance(gates, dict)
+                        and bool(gates)
+                        and all(v is True or v == "pass" for v in gates.values())
+                    )
+                    # Native green crystallizations (and preflight-probed green completions) are completed.
+                    payload["completed"] = (
+                        payload.get("directive") == "CRYSTALLIZE"
+                        or payload.get("governor_directive") == "CRYSTALLIZE"
+                        or (payload.get("directive") == "EPISTEMIC_PROBE" and all_green)
+                    )
                 if record.kind not in {"trajectory", "uv_state", "gauge_collapse", "verified_patch"}:
                     continue
                 if not _verified(payload) or eta is None or not math.isfinite(eta) or eta < min_eta:

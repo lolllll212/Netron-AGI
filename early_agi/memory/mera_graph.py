@@ -20,6 +20,7 @@ from ..backends.base import RelaxationBackend
 from ..backends.classical_svd import ClassicalSVDBackend
 from ..core.adaptation.signatures import AnalogicalMatcher, AnalogyMatch, StructuralSignature
 from ..core.cold_sink import ColdSink, SinkRecord, SinkScope, canonical_json
+from ..core.decc import DeccHubRouter, SinkBackedDeccStore
 
 __all__ = ["MERGED", "SUPERSEDED", "CoarseGrainReport", "MeraGraph"]
 
@@ -145,12 +146,21 @@ class MeraGraph:
         db_path: str | Path = ":memory:",
         *,
         backend: RelaxationBackend | None = None,
+        use_decc: bool = False,
+        decc_config: Any = None,
     ) -> None:
         self.sink = sink
         self.db_path = str(db_path)
         self.backend = backend or ClassicalSVDBackend()
         self.analogies = AnalogicalMatcher()
         self._lock = threading.RLock()
+        self.use_decc = bool(use_decc)
+        self._decc_store: SinkBackedDeccStore | None = (
+            SinkBackedDeccStore(self.sink, self) if self.use_decc else None
+        )
+        self._decc_router: DeccHubRouter | None = (
+            DeccHubRouter(config=decc_config, store=self._decc_store) if self.use_decc else None
+        )
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
@@ -384,16 +394,71 @@ class MeraGraph:
         min_similarity: float = 0.75,
         *,
         latest_only: bool = True,
+        truncation_error: float = 0.0,
+        use_decc: bool | None = None,
+        exploration: bool = False,
     ) -> dict[str, Any] | None:
         """Zero-shot recall of module cuts and test-locking order at cosine >= .75."""
         excluded = self._retired_pattern_ids() if latest_only else frozenset()
-        match = self.analogies.best_match(
-            signature,
-            min_similarity=min_similarity,
-            exclude_pattern_ids=excluded,
-        )
-        if match is None:
-            return None
+        decc_enabled = self.use_decc if use_decc is None else bool(use_decc)
+        if not decc_enabled:
+            match = self.analogies.best_match(
+                signature,
+                min_similarity=min_similarity,
+                exclude_pattern_ids=excluded,
+            )
+            if match is None:
+                return None
+        else:
+            matches = self.rank_analogies(
+                signature,
+                min_similarity=min_similarity,
+                latest_only=latest_only,
+            )
+            if not matches:
+                return None
+            if self._decc_store is None:
+                self._decc_store = SinkBackedDeccStore(self.sink, self)
+            if self._decc_router is None:
+                self._decc_router = DeccHubRouter(store=self._decc_store)
+            arm_ids = [item.pattern_id for item in matches]
+            self._decc_router.ensure_arms(
+                arm_ids,
+                conductances={
+                    item.pattern_id: max(0.15, min(0.95, float(item.similarity))) for item in matches
+                },
+            )
+            self._decc_router.resurrect(signature, min_similarity=min_similarity)
+            probs, h_norm, flags = self._decc_router.probabilities(
+                arm_ids,
+                truncation_error=float(truncation_error),
+            )
+            if exploration and len(matches) > 1:
+                chosen_id, _, _, _ = self._decc_router.select(
+                    arm_ids,
+                    truncation_error=float(truncation_error),
+                    exploration=True,
+                )
+                match = next((m for m in matches if m.pattern_id == chosen_id), matches[0])
+            else:
+                match = max(
+                    matches,
+                    key=lambda m: (round(probs.get(m.pattern_id, 0.0), 9), m.similarity, m.pattern_id),
+                )
+            metadata = dict(match.metadata)
+            metadata["decc_prob"] = round(float(probs.get(match.pattern_id, 1.0)), 6)
+            metadata["decc_entropy"] = round(float(h_norm), 6)
+            metadata["decc_flags"] = int(flags)
+            return {
+                "pattern_id": match.pattern_id,
+                "similarity": match.similarity,
+                "strategy_hint": match.strategy_hint,
+                "module_cut": metadata.get("module_cut", "dependency_cut"),
+                "test_locking_order": list(
+                    metadata.get("test_locking_order", ["read-only probe", "lock tests", "crystallize"])
+                ),
+                "metadata": metadata,
+            }
         metadata = dict(match.metadata)
         return {
             "pattern_id": match.pattern_id,
@@ -405,6 +470,38 @@ class MeraGraph:
             ),
             "metadata": metadata,
         }
+
+    def record_decc_outcome(
+        self,
+        pattern_id: str,
+        *,
+        ok: bool,
+        surprise: float | None = None,
+        truncation_error: float = 0.0,
+    ) -> tuple[str | None, float, int] | None:
+        if self._decc_router is None:
+            if not self.use_decc:
+                return None
+            if self._decc_store is None:
+                self._decc_store = SinkBackedDeccStore(self.sink, self)
+            self._decc_router = DeccHubRouter(store=self._decc_store)
+        surp = float(surprise) if surprise is not None else (0.0 if ok else 1.0)
+        return self._decc_router.observe(
+            pattern_id,
+            reward=1.0 if (ok and surp <= 0.0) else 0.0,
+            surprise=surp,
+            truncation_error=float(truncation_error),
+        )
+
+    def consolidate_decc_memory(
+        self,
+        *,
+        signature: StructuralSignature | None = None,
+        task: str = "",
+    ) -> list[tuple[str, float, float, float]]:
+        if self._decc_router is None:
+            return []
+        return self._decc_router.consolidate(signature=signature, task=task)
 
     def link(self, src: str, dst: str, relation: str, weight: float = 1.0) -> None:
         with self._lock:
@@ -473,6 +570,75 @@ class MeraGraph:
             if bare in retired or node_hash in retired:
                 excluded.add(str(pattern_id))
         return excluded
+
+    @staticmethod
+    def _cluster_decomposition(
+        *,
+        pattern: Sequence[str],
+        strategy_hint: str,
+        report: Any,
+        rank: int,
+        eta_mean: float | None,
+    ) -> dict[str, Any]:
+        """Derive non-constant abstraction guidance from cluster regime and gates."""
+        passed_gates = sorted(item.removeprefix("gate:") for item in pattern if str(item).startswith("gate:"))
+        is_volume = bool(getattr(report, "is_volume_law", False))
+        eff_rank = int(getattr(report, "effective_rank", rank) or rank)
+        hint = strategy_hint.upper()
+        if is_volume:
+            module_cut = f"bipartition_rank_{max(1, eff_rank)}"
+        elif hint == "SHIFT_COORDINATE":
+            module_cut = f"coordinate_reframe_rank_{max(1, eff_rank)}"
+        elif hint == "RECALL_SINK":
+            module_cut = "rollback_boundary_cut"
+        elif hint == "EPISTEMIC_PROBE":
+            module_cut = f"probe_frontier_cut:{'+'.join(passed_gates[:2]) or 'unscoped'}"
+        elif len(passed_gates) >= 2:
+            module_cut = f"gate_scoped_cut:{'+'.join(passed_gates[:3])}"
+        elif eta_mean is not None and eta_mean > 0.5:
+            module_cut = "localized_patch_cut"
+        else:
+            module_cut = "dependency_cut"
+
+        if hint == "RECALL_SINK":
+            probe_depth = 3
+            locking = ["read-only probe", "recall sink", "lock tests", "reframe"]
+            sequence = ["read-only probe", "recall sink", "boundary cut", "verify"]
+        elif is_volume or hint == "SHIFT_COORDINATE":
+            probe_depth = 2
+            locking = ["read-only probe", "bipartition cut", "lock tests", "crystallize"]
+            sequence = ["read-only probe", module_cut, "lock tests", "crystallize"]
+        elif hint == "EPISTEMIC_PROBE":
+            probe_depth = 2
+            locking = ["read-only probe", "lock tests", "crystallize"]
+            sequence = ["read-only probe", "distill constraints", "lock tests", "crystallize"]
+        else:
+            probe_depth = 1
+            locking = (
+                ["lock tests", "crystallize"]
+                if eta_mean and eta_mean > 0.5
+                else [
+                    "read-only probe",
+                    "lock tests",
+                    "crystallize",
+                ]
+            )
+            sequence = (
+                ["lock tests", module_cut, "crystallize"]
+                if probe_depth == 1 and passed_gates
+                else [
+                    "read-only probe",
+                    "lock tests",
+                    module_cut,
+                    "crystallize",
+                ]
+            )
+        return {
+            "module_cut": module_cut,
+            "test_locking_order": locking,
+            "probe_depth": probe_depth,
+            "sequence": sequence,
+        }
 
     def coarse_grain(
         self,
@@ -547,11 +713,6 @@ class MeraGraph:
         support_total = 0
         analogy_count = 0
         guidance_count = 0
-        decomposition = {
-            "module_cut": "dependency_cut",
-            "test_locking_order": ["read-only probe", "lock tests", "crystallize"],
-            "probe_depth": 1,
-        }
         for members in buckets.values():
             if len(members) < 2:
                 continue
@@ -560,10 +721,18 @@ class MeraGraph:
             directives = Counter(str(member.payload.get("directive", "")) for member in members)
             etas = [member.eta_cog for member in members if member.eta_cog is not None]
             strategy_hint = directives.most_common(1)[0][0] if directives else ""
+            eta_mean = round(float(np.mean(etas)), 6) if etas else None
+            decomposition = self._cluster_decomposition(
+                pattern=pattern,
+                strategy_hint=strategy_hint,
+                report=report,
+                rank=k,
+                eta_mean=eta_mean,
+            )
             payload = {
                 "pattern": pattern,
                 "support": len(members),
-                "eta_mean": round(float(np.mean(etas)), 6) if etas else None,
+                "eta_mean": eta_mean,
                 "directive": strategy_hint,
                 "members": [member.hash for member in members],
                 "source_scale": scale,
@@ -595,7 +764,7 @@ class MeraGraph:
             # carries no concrete paths or function names.
             guidance_payload = {
                 "abstraction_level": f"L{max(1, scale + 1)}",
-                "sequence": ["read-only probe", "lock tests", "module cut", "crystallize"],
+                "sequence": list(decomposition["sequence"]),
                 "module_cut": decomposition["module_cut"],
                 "test_locking_order": list(decomposition["test_locking_order"]),
                 "probe_depth": decomposition["probe_depth"],
@@ -621,7 +790,7 @@ class MeraGraph:
             self.register_analogy(
                 guidance_digest,
                 signature,
-                strategy_hint or "module_cut",
+                strategy_hint or str(decomposition["module_cut"]),
                 metadata={**metadata, "guidance": True},
             )
             for member in members:

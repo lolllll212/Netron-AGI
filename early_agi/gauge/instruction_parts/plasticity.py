@@ -124,6 +124,7 @@ class _PlasticityOps:
             "entanglement": (self.execution.entanglement.as_dict() if self.execution.entanglement else {}),
             "eta": round(self.execution.eta, 6),
             "directive": self.execution.directive.value,
+            "governor_directive": self.execution.governor_directive.value,
             "uv_scale": uv_scale,
             "ir_scale": ir_scale,
             "run_index": self.execution.run_index,

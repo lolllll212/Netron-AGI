@@ -146,6 +146,7 @@ class Settings:
     # Appended so existing positional Settings(...) constructions keep their meaning.
     backend: str = "classical_svd"
     directive_path: str = ":memory:"
+    learning_mode: str = "legacy"
 
     @classmethod
     def from_env(
@@ -170,6 +171,14 @@ class Settings:
                 "NVIDIA_API_KEY",
             )
         )
+        sink_path = _str(source, "EARLY_AGI_SINK", ":memory:")
+        explicit_mera = _lookup(source, "EARLY_AGI_MERA")
+        if explicit_mera is not None:
+            mera_path = explicit_mera
+        elif sink_path != ":memory:":
+            mera_path = str(Path(str(Path(sink_path).with_suffix("")) + ".mera.sqlite3"))
+        else:
+            mera_path = ":memory:"
         settings = cls(
             base_url=_str(source, "EARLY_AGI_BASE_URL", _str(source, "OPENAI_BASE_URL", DEFAULT_BASE_URL)),
             api_key=_str(source, "EARLY_AGI_API_KEY", _str(source, "NVIDIA_API_KEY", "")),
@@ -182,10 +191,11 @@ class Settings:
             tau=_float(source, "EARLY_AGI_TAU", 0.15, minimum=1e-9, maximum=1.0),
             backend=_str(source, "EARLY_AGI_BACKEND", "classical_svd"),
             directive_path=_str(source, "EARLY_AGI_DIRECTIVE_DB", ":memory:"),
+            learning_mode=_str(source, "EARLY_AGI_LEARNING_MODE", _str(source, "EARLY_AGI_MODE", "legacy")),
             eta_high=_float(source, "EARLY_AGI_ETA_HIGH", 1.2, minimum=0.0),
             eta_min=_float(source, "EARLY_AGI_ETA_MIN", 0.15, minimum=0.0),
-            sink_path=_str(source, "EARLY_AGI_SINK", ":memory:"),
-            mera_path=_str(source, "EARLY_AGI_MERA", ":memory:"),
+            sink_path=sink_path,
+            mera_path=mera_path,
             max_files=_int(source, "EARLY_AGI_MAX_FILES", 200, minimum=1, maximum=100_000),
             llm_enabled=_bool(source, "EARLY_AGI_LLM_ENABLED", explicit_llm),
             extra={
@@ -208,6 +218,10 @@ class Settings:
             raise ConfigError("EARLY_AGI_BASE_URL must use http:// or https://")
         if self.llm_enabled and (not self.fast_model or not self.deep_model):
             raise ConfigError("live routing requires both model names")
+        if self.learning_mode not in ("legacy", "phase1", "decc"):
+            raise ConfigError(
+                f"EARLY_AGI_LEARNING_MODE/EARLY_AGI_MODE must be one of legacy, phase1, decc; got {self.learning_mode!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -249,7 +263,12 @@ class Settings:
             chi_max=self.chi_max,
             tau=self.tau,
         )
-        graph = MeraGraph(sink, self.mera_path, backend=kernel.backend)
+        graph = MeraGraph(
+            sink,
+            self.mera_path,
+            backend=kernel.backend,
+            use_decc=(self.learning_mode == "decc"),
+        )
         scanner = RepoScanner(root, max_files=self.max_files)
         return RuntimeBundle(
             settings=self,
@@ -274,6 +293,8 @@ _KNOWN_ENV = frozenset(
         "EARLY_AGI_TAU",
         "EARLY_AGI_BACKEND",
         "EARLY_AGI_DIRECTIVE_DB",
+        "EARLY_AGI_MODE",
+        "EARLY_AGI_LEARNING_MODE",
         "EARLY_AGI_ETA_HIGH",
         "EARLY_AGI_ETA_MIN",
         "EARLY_AGI_SINK",

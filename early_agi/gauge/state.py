@@ -89,6 +89,7 @@ class GaugeExecutionState:
         self.coupling_fingerprint = ""
         self.eta = 0.0
         self.directive = Directive.CRYSTALLIZE
+        self.governor_directive = Directive.CRYSTALLIZE
         self.drag = False
         self.events: set[str] = set()
         self.tick: TickResult | None = None

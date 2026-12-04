@@ -75,9 +75,11 @@ class _GovernanceOps:
 
     def _op_govern_check(self, _args: dict[str, Any], _instruction: Instruction) -> dict[str, Any]:
         report = self.execution.entanglement or EntanglementReport(0.0, 0.0, 0, False)
-        self.execution.eta, self.execution.directive = self.vm.kernel.governor.evaluate(
+        self.execution.eta, evaluated_directive = self.vm.kernel.governor.evaluate(
             self.execution.verified_drop, self.execution.cost, report
         )
+        self.execution.governor_directive = evaluated_directive
+        self.execution.directive = evaluated_directive
         rolling = self.vm.kernel.governor.rolling_eta
         self.execution.drag = bool(
             self.execution.eta <= self.vm.kernel.governor.eta_min
@@ -96,10 +98,10 @@ class _GovernanceOps:
         if self.execution.directive is Directive.RECALL_SINK:
             self.execution.events.update({"frustration", "recall"})
         if self.execution.plasticity.get("preflight_probe") and self.execution.probe_results:
-            # The preflight directive is part of the trace, and the nested trap
-            # still records the declared read-only probe without repeating it.
-            self.execution.directive = Directive.EPISTEMIC_PROBE
-            self.execution.events.add("high_novelty")
+            self.execution.events.update({"high_novelty", "preflight_probe"})
+            # Preserve CRYSTALLIZE on verified green collapse; otherwise surface EPISTEMIC_PROBE.
+            if evaluated_directive is not Directive.CRYSTALLIZE:
+                self.execution.directive = Directive.EPISTEMIC_PROBE
         return {
             "eta": round(self.execution.eta, 6),
             "directive": self.execution.directive.value,

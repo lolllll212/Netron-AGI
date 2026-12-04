@@ -95,13 +95,19 @@ class _SynthesisCore:
 
     @staticmethod
     def _default_gate() -> DarkStateGate:
-        """A deterministic dark-state gate over every replayed candidate."""
+        """A deterministic dark-state gate checking positive gain and non-regression."""
 
         def check(state: Mapping[str, Any]) -> bool:
-            if state.get("has_regressions") is True:
+            if state.get("_synthesis_introduced_regression") is True:
                 return False
-            verdicts = state.get("gates") or {}
-            if isinstance(verdicts, Mapping) and any(str(value) == "fail" for value in verdicts.values()):
+            baseline_regressions = state.get("_synthesis_baseline_had_regressions")
+            if baseline_regressions is None:
+                if state.get("has_regressions") is True:
+                    return False
+                verdicts = state.get("gates") or {}
+                if isinstance(verdicts, Mapping) and any(str(value) == "fail" for value in verdicts.values()):
+                    return False
+            elif baseline_regressions is False and state.get("has_regressions") is True:
                 return False
             try:
                 return float(state.get(_GAIN_KEY, 0.0) or 0.0) > 0.0
