@@ -177,8 +177,13 @@ class GaugeVM:
             tau=self.settings.tau,
         )
         self.kernel.registry = self.registry
-        self.graph = MeraGraph(self.sink, self.settings.mera_path, backend=self.backend)
-        self.reflex_library = ReflexLibrary(self.graph)
+        sink_db = str(getattr(self.sink, "db_path", ":memory:") or ":memory:")
+        mera_path = self.settings.mera_path
+        if settings is None and mera_path == ":memory:" and sink_db != ":memory:":
+            mera_path = str(Path(str(Path(sink_db).with_suffix("")) + ".mera.sqlite3"))
+        use_decc = self.settings.learning_mode == "decc"
+        self.graph = MeraGraph(self.sink, mera_path, backend=self.backend, use_decc=use_decc)
+        self.reflex_library = ReflexLibrary(self.graph, use_decc=use_decc)
         self.base_gates = list(self.kernel.gates)
         self.synthesizer = self._configure_synthesizer(router, synthesizer)
         self.execution = GaugeExecutionState(self)

@@ -299,12 +299,18 @@ def run_netron_gauge(
     """Run `netron_plastic.gauge` with bounded-chi and real Gauge gates."""
     source = program_source or load_gauge_program()
     _clear_pycache(Path(root))
+    sink_db = str(getattr(sink, "db_path", ":memory:") or ":memory:")
+    derived_mera = (
+        str(Path(str(Path(sink_db).with_suffix("")) + ".mera.sqlite3"))
+        if sink_db != ":memory:"
+        else ":memory:"
+    )
     settings = Settings.from_env(
         {
             "EARLY_AGI_BACKEND": "bounded_chi",
             "EARLY_AGI_TIMEOUT": str(float(timeout_s)),
-            "EARLY_AGI_SINK": ":memory:",
-            "EARLY_AGI_MERA": ":memory:",
+            "EARLY_AGI_SINK": sink_db,
+            "EARLY_AGI_MERA": derived_mera,
             "EARLY_AGI_DIRECTIVE_DB": ":memory:",
         },
         load_dotenv=False,
@@ -317,7 +323,10 @@ def run_netron_gauge(
         backend=backend,
         registry=build_default_registry(root),
     )
-    result = vm.run(source, name="netron_plastic.gauge")
+    try:
+        result = vm.run(source, name="netron_plastic.gauge")
+    finally:
+        vm.graph.close()
     data = result.as_dict()
     gates = {str(name): str(verdict) for name, verdict in dict(data.get("gates") or {}).items()}
     tick = data.get("tick") if isinstance(data.get("tick"), Mapping) else {}

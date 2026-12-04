@@ -102,6 +102,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--output", "-o", help="write JSON to this path instead of stdout")
     parser.add_argument("--compact", action="store_true", help="emit compact JSON")
+    parser.add_argument(
+        "--decc-ablation",
+        action="store_true",
+        help="run the 4-way DECC ablation benchmark (legacy, phase1, uncoupled DECC, full DECC)",
+    )
+    parser.add_argument(
+        "--decc-episodes",
+        type=int,
+        default=10000,
+        help="symbolic cached rollout episodes per condition in --decc-ablation",
+    )
     return parser
 
 
@@ -181,6 +192,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             enabled=True,
         )
     try:
+        if args.decc_ablation:
+            from .decc_ablation import run_decc_ablation
+
+            report = run_decc_ablation(rollout_episodes=max(1, int(args.decc_episodes)))
+            _write(_dump(report, compact=bool(args.compact)), args.output)
+            return 0 if report["summary"]["within_5min_budget"] else 1
         if args.race:
             report = run_race_ab_benchmark(
                 k=args.k,

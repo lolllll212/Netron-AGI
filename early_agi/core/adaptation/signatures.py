@@ -183,6 +183,8 @@ class AnalogicalMatcher:
             if pattern_id in excluded:
                 continue
             vector = candidate.to_vector()
+            if vector.shape != query.shape:
+                continue
             v_norm = float(np.linalg.norm(vector))
             if v_norm <= 1e-12:
                 continue

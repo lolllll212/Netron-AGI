@@ -35,6 +35,7 @@ from typing import Any
 from ..core.adaptation.signatures import AnalogyMatch, StructuralSignature
 from ..core.adaptation.surprise import SynapticDecay
 from ..core.cold_sink import SinkRecord, canonical_json
+from ..core.decc import DeccHubRouter, SinkBackedDeccStore
 from ..operators.registry import OperatorSpec
 from .mera_graph import MeraGraph
 
@@ -377,12 +378,40 @@ def _chain_succeeded(record: SinkRecord) -> bool:
     return payload.get("ok") is True and all(verdict != "fail" for verdict in verdicts)
 
 
-def _operator_fused_fn(name: str, chain: tuple[str, ...]):
+def _operator_fused_fn(name: str, chain: tuple[str, ...], registry: Any | None = None):
     def fused_fn(**kwargs: Any) -> dict[str, Any]:
+        raw_state = kwargs.get("state")
+        state = dict(raw_state) if isinstance(raw_state, Mapping) else dict(kwargs)
+        steps: list[dict[str, Any]] = []
+        if registry is not None:
+            for op_name in chain:
+                if op_name == name or not hasattr(registry, "names") or op_name not in registry.names():
+                    steps.append({"op": op_name, "executed": False})
+                    continue
+                try:
+                    spec = registry.operator(op_name)
+                except Exception:
+                    steps.append({"op": op_name, "executed": False})
+                    continue
+                if (
+                    str(getattr(spec, "kind", "")).casefold() == "write"
+                    and getattr(registry, "directive", "") == "EPISTEMIC_PROBE"
+                ):
+                    steps.append({"op": op_name, "executed": False, "skipped": "epistemic_probe"})
+                    continue
+                try:
+                    output = spec.fn(state=dict(state))
+                except TypeError:
+                    output = spec.fn()
+                if isinstance(output, Mapping):
+                    state.update(dict(output))
+                steps.append({"op": op_name, "executed": True})
         return {
             "fused": True,
             "reflex": name,
             "chain": list(chain),
+            "steps": steps,
+            "state": state,
             "state_keys": sorted(kwargs),
         }
 
@@ -477,7 +506,7 @@ def compile_operator_reflexes(
             registry.replace(
                 OperatorSpec(
                     name=name,
-                    fn=_operator_fused_fn(name, chain),
+                    fn=_operator_fused_fn(name, chain, registry=registry),
                     kind="READ",
                     reads=frozenset({"coordinate/*"}),
                     cost=0.0,
@@ -504,11 +533,35 @@ class ReflexLibrary:
         miss_limit: int = 2,
         confidence_threshold: float = 0.30,
         decay: SynapticDecay | None = None,
+        use_decc: bool = False,
+        decc_config: Any = None,
     ) -> None:
         self.graph = graph
         self.miss_limit = max(1, miss_limit)
         self.confidence_threshold = float(confidence_threshold)
         self.decay = decay or SynapticDecay()
+        self.use_decc = bool(use_decc)
+        self._decc_config = decc_config
+        self._decc_store: SinkBackedDeccStore | None = (
+            SinkBackedDeccStore(self.graph.sink, self.graph) if self.use_decc else None
+        )
+        self._decc_router: DeccHubRouter | None = (
+            DeccHubRouter(config=decc_config, store=self._decc_store) if self.use_decc else None
+        )
+        self._decays: dict[str, SynapticDecay] = {}
+        self._eta_predictions: dict[str, float] = {}
+
+    def _sync_decc(self, candidates: Sequence[CompiledReflex] | None = None) -> DeccHubRouter | None:
+        if not self.use_decc or self._decc_router is None:
+            return None
+        items = list(candidates) if candidates is not None else self.reflexes()
+        if items:
+            self._decc_router.ensure_arms(
+                [r.hash for r in items],
+                conductances={r.hash: max(0.1, min(0.95, float(r.confidence))) for r in items},
+                importances={r.hash: max(0.0, float(r.support) * 0.1) for r in items},
+            )
+        return self._decc_router
 
     def compile(
         self,
@@ -616,17 +669,84 @@ class ReflexLibrary:
         )
         return self.best_analogy(signature, min_similarity=min_similarity)
 
-    # -- loading ------------------------------------------------------------
-    def _outcomes(self) -> dict[str, list[bool]]:
-        outcomes: dict[str, list[bool]] = {}
+    def _new_decay(self) -> SynapticDecay:
+        return SynapticDecay(
+            base_half_life=self.decay.base_half_life,
+            ema_alpha=self.decay.ema_alpha,
+            min_confidence=self.decay.min_confidence,
+        )
+
+    def _decay_for(self, reflex_hash: str) -> SynapticDecay:
+        existing = self._decays.get(reflex_hash)
+        if existing is None:
+            existing = self._new_decay()
+            self._decays[reflex_hash] = existing
+        return existing
+
+    @staticmethod
+    def _prediction_surprise(
+        *,
+        ok: bool,
+        expected_eta: float | None,
+        observed_eta: float | None,
+    ) -> float:
+        """Compute downside/prediction-error surprise rather than raw |eta_cog|."""
+        if ok:
+            if expected_eta is not None and observed_eta is not None:
+                return max(0.0, float(expected_eta) - float(observed_eta))
+            return 0.0
+        if expected_eta is not None and observed_eta is not None:
+            return abs(float(expected_eta) - float(observed_eta))
+        if observed_eta is not None:
+            return abs(float(observed_eta))
+        return 1.0
+
+    def _outcome_records(self) -> dict[str, list[dict[str, Any]]]:
+        outcomes: dict[str, list[dict[str, Any]]] = {}
         for record in self.graph.sink.records(kinds=("reflex_outcome",)):
             target = record.payload.get("reflex")
             if isinstance(target, str):
-                outcomes.setdefault(target, []).append(bool(record.payload.get("ok")))
+                outcomes.setdefault(target, []).append(dict(record.payload))
         return outcomes
 
+    # -- loading ------------------------------------------------------------
+    def _outcomes(self) -> dict[str, list[bool]]:
+        outcomes: dict[str, list[bool]] = {}
+        for target, entries in self._outcome_records().items():
+            outcomes[target] = [bool(item.get("ok")) for item in entries]
+        return outcomes
+
+    def _reconstruct_decay(self, reflex_hash: str, entries: Sequence[Mapping[str, Any]]) -> SynapticDecay:
+        if not entries:
+            return self._decays.get(reflex_hash) or self._new_decay()
+        decay = self._new_decay()
+        expected: float | None = None
+        alpha = max(0.0, min(1.0, float(decay.ema_alpha)))
+        for item in entries:
+            ok = bool(item.get("ok"))
+            raw_eta = item.get("eta_cog")
+            obs_eta = float(raw_eta) if raw_eta is not None else None
+            raw_pred = item.get("predicted_eta")
+            if raw_pred is not None:
+                expected = float(raw_pred)
+            elif expected is None and ok and obs_eta is not None:
+                expected = obs_eta
+            raw_surprise = item.get("surprise")
+            surprise = (
+                float(raw_surprise)
+                if raw_surprise is not None
+                else self._prediction_surprise(ok=ok, expected_eta=expected, observed_eta=obs_eta)
+            )
+            decay.observe(ok=ok, surprise=surprise)
+            if obs_eta is not None and (ok or expected is None):
+                expected = obs_eta if expected is None else (alpha * obs_eta + (1.0 - alpha) * expected)
+        self._decays[reflex_hash] = decay
+        if expected is not None:
+            self._eta_predictions[reflex_hash] = expected
+        return decay
+
     def reflexes(self) -> list[CompiledReflex]:
-        outcomes = self._outcomes()
+        outcome_entries = self._outcome_records()
         compiled: list[CompiledReflex] = []
         for node in self.graph.nodes(kind="reflex"):
             payload = node["payload"]
@@ -636,14 +756,16 @@ class ReflexLibrary:
                 continue
             if not edits:
                 continue
-            history = outcomes.get(node["hash"], [])
+            entries = outcome_entries.get(node["hash"], [])
+            history = [bool(item.get("ok")) for item in entries]
+            decay = self._reconstruct_decay(node["hash"], entries)
             rules = self.graph.sources(node["hash"], "compiled_into")
             hits = sum(1 for ok in history if ok)
             misses = sum(1 for ok in history if not ok)
             support = len(self.graph.sources(node["hash"], "compiled_from"))
             created_at = node.get("created_at")
             elapsed_hours = max(0.0, time.time() - float(created_at)) / 3600.0 if created_at else 0.0
-            age_steps = max(0, len(history) - hits) + int(elapsed_hours) + int(self.decay.surprise_ema * 2)
+            age_steps = max(0, len(history) - hits) + int(elapsed_hours) + int(decay.surprise_ema * 2)
             compiled.append(
                 CompiledReflex(
                     hash=node["hash"],
@@ -658,7 +780,7 @@ class ReflexLibrary:
                     task_signatures=tuple(
                         str(item) for item in payload.get("task_signatures", ()) if isinstance(item, str)
                     ),
-                    confidence=self.decay.confidence(
+                    confidence=decay.confidence(
                         support=support, hits=hits, misses=misses, age_steps=age_steps
                     ),
                     created_at=created_at,
@@ -677,12 +799,12 @@ class ReflexLibrary:
         *,
         task: str | None = None,
         context: Mapping[str, Any] | None = None,
+        truncation_error: float = 0.0,
     ) -> CompiledReflex | None:
         """Best live reflex whose task and learned pre-states all still hold."""
         requested_task = task if task is not None else (context or {}).get("task")
         signature = task_signature(str(requested_task)) if requested_task is not None else None
-        best: CompiledReflex | None = None
-        best_score = (-1.0, -1, -1)
+        accepted: list[CompiledReflex] = []
         for reflex in self.reflexes():
             # No binary active/retired flag: confidence is a continuous weight
             # combining recency, surprise and the synaptic fast weight.
@@ -692,10 +814,29 @@ class ReflexLibrary:
                 continue
             if not all(edit.accepts(root) for edit in reflex.edits):
                 continue
-            score = (reflex.confidence, len(reflex.expected_gates), reflex.support)
-            if best is None or score > best_score:
-                best, best_score = reflex, score
-        return best
+            accepted.append(reflex)
+        if not accepted:
+            return None
+        if not self.use_decc or self._decc_router is None:
+            return max(
+                accepted,
+                key=lambda r: (r.confidence, len(r.expected_gates), r.support),
+            )
+        router = self._sync_decc(accepted)
+        assert router is not None
+        probs, _, _ = router.probabilities(
+            [r.hash for r in accepted],
+            truncation_error=truncation_error,
+        )
+        return max(
+            accepted,
+            key=lambda r: (
+                round(probs.get(r.hash, 0.0), 9),
+                r.confidence,
+                len(r.expected_gates),
+                r.support,
+            ),
+        )
 
     def record(
         self,
@@ -704,10 +845,36 @@ class ReflexLibrary:
         ok: bool,
         eta_cog: float | None = None,
         parent_hash: str | None = None,
+        predicted_eta: float | None = None,
+        truncation_error: float = 0.0,
     ) -> str:
-        """Archive the outcome and fade confidence on surprise or failure."""
-        surprise = abs(float(eta_cog)) if eta_cog is not None else (0.0 if ok else 1.0)
-        self.decay.observe(ok=ok, surprise=surprise)
+        """Archive the outcome and update per-reflex prediction-error decay."""
+        obs_eta = float(eta_cog) if eta_cog is not None else None
+        expected = (
+            float(predicted_eta) if predicted_eta is not None else self._eta_predictions.get(reflex.hash)
+        )
+        if expected is None and ok and obs_eta is not None:
+            expected = obs_eta
+        surprise = self._prediction_surprise(ok=bool(ok), expected_eta=expected, observed_eta=obs_eta)
+        decay = self._decay_for(reflex.hash)
+        decay.observe(ok=ok, surprise=surprise)
+        if not ok:
+            # Mirror failures onto the library summary decay without cross-contaminating wins.
+            self.decay.observe(ok=False, surprise=surprise)
+        if self.use_decc:
+            router = self._sync_decc((reflex,))
+            if router is not None:
+                router.observe(
+                    reflex.hash,
+                    reward=1.0 if (ok and surprise <= 0.0) else 0.0,
+                    surprise=float(surprise),
+                    truncation_error=float(truncation_error),
+                )
+        if obs_eta is not None and (ok or reflex.hash not in self._eta_predictions):
+            alpha = max(0.0, min(1.0, float(decay.ema_alpha)))
+            self._eta_predictions[reflex.hash] = (
+                obs_eta if expected is None else (alpha * obs_eta + (1.0 - alpha) * expected)
+            )
         return self.graph.sink.put(
             "reflex_outcome",
             {
@@ -715,11 +882,35 @@ class ReflexLibrary:
                 "name": reflex.name,
                 "ok": bool(ok),
                 "tick": parent_hash,
-                "eta_cog": None if eta_cog is None else round(float(eta_cog), 6),
-                "surprise_ema": round(self.decay.surprise_ema, 6),
-                "fast_weight": round(self.decay.fast_weight, 6),
+                "eta_cog": None if obs_eta is None else round(obs_eta, 6),
+                "predicted_eta": None if expected is None else round(expected, 6),
+                "surprise": round(surprise, 6),
+                "surprise_ema": round(decay.surprise_ema, 6),
+                "fast_weight": round(decay.fast_weight, 6),
             },
             scale=0,
             parent_hash=parent_hash,
             eta_cog=eta_cog,
         )
+
+    def consolidate_decc(
+        self,
+        *,
+        signature: StructuralSignature | None = None,
+        task: str = "",
+    ) -> list[tuple[str, float, float, float]]:
+        if not self.use_decc or self._decc_router is None:
+            return []
+        self._sync_decc()
+        return self._decc_router.consolidate(signature=signature, task=task)
+
+    def resurrect_decc(
+        self,
+        signature: StructuralSignature,
+        *,
+        min_similarity: float = 0.72,
+    ) -> list[str]:
+        if not self.use_decc or self._decc_router is None:
+            return []
+        self._sync_decc()
+        return self._decc_router.resurrect(signature, min_similarity=min_similarity)

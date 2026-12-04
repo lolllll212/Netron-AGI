@@ -106,7 +106,9 @@ class _ReplayMixin:
         improvements = [float(item.get("improvement", 0.0)) for item in results]
         strictly_improved = all(math.isfinite(value) and value > 0.0 for value in improvements)
         candidate_states = [dict(item.get("state", {})) for item in results]
-        gates_green, gate_detail = self._gates_green(candidate_states)
+        baseline_states = [dict(case.state) for case in cases]
+        annotated_candidates = self._annotate_replay_regressions(baseline_states, candidate_states)
+        gates_green, gate_detail = self._gates_green(annotated_candidates, baseline_states=baseline_states)
         baselines = [float(item.get("baseline_eta", 0.0)) for item in results]
         candidates = [float(item.get("candidate_eta", 0.0)) for item in results]
         historical = [index for index, case in enumerate(cases) if case.role == "historical"]
@@ -295,10 +297,38 @@ class _ReplayMixin:
                     continue
         return passed / total if total else 0.0
 
-    def _gates_green(self, states: Sequence[Mapping[str, Any]]) -> tuple[bool, str]:
+    @staticmethod
+    def _annotate_replay_regressions(
+        baseline_states: Sequence[Mapping[str, Any]],
+        candidate_states: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Annotate each candidate state with whether it introduced a new regression."""
+        annotated: list[dict[str, Any]] = []
+        for base, cand in zip(baseline_states, candidate_states, strict=True):
+            updated = dict(cand)
+            base_reg = bool(base.get("has_regressions", False))
+            cand_reg = bool(cand.get("has_regressions", False))
+            base_gates = base.get("gates") if isinstance(base.get("gates"), Mapping) else {}
+            cand_gates = cand.get("gates") if isinstance(cand.get("gates"), Mapping) else {}
+            gate_regressed = any(
+                str(base_gates.get(k)) == "pass" and str(cand_gates.get(k)) == "fail" for k in base_gates
+            )
+            introduced = (not base_reg and cand_reg) or gate_regressed
+            updated["_synthesis_baseline_had_regressions"] = base_reg
+            updated["_synthesis_introduced_regression"] = introduced
+            annotated.append(updated)
+        return annotated
+
+    def _gates_green(
+        self,
+        states: Sequence[Mapping[str, Any]],
+        *,
+        baseline_states: Sequence[Mapping[str, Any]] | None = None,
+    ) -> tuple[bool, str]:
         if not self.gates:
             return False, "no dark-state gates configured"
-        for state in states:
+        baselines = list(baseline_states) if baseline_states is not None else [None] * len(states)
+        for state, base in zip(states, baselines, strict=True):
             for gate in self.gates:
                 name = str(getattr(gate, "name", type(gate).__name__))
                 try:
@@ -307,6 +337,15 @@ class _ReplayMixin:
                 except Exception as exc:
                     return False, f"dark-state gate {name!r} raised {type(exc).__name__}: {exc}"
                 if passed is not True:
+                    # Non-default gates may already fail on high-drag historical baselines;
+                    # reject only if they degraded relative to baseline or failed on new_task.
+                    if base is not None and name != "synthesis_replay_safe":
+                        try:
+                            base_passed = getattr(gate.evaluate(base), "passed", None)
+                        except Exception:
+                            base_passed = None
+                        if base_passed is False and state is not states[-1]:
+                            continue
                     verdict = getattr(result, "verdict", str(passed))
                     return False, f"dark-state gate {name!r} is {verdict}"
         return True, ""

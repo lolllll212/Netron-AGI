@@ -76,6 +76,11 @@ jobs:
             native/netron_native/csrc/netron_svd.c \
             native/netron_native/csrc/netron_svd_test.c -lm -o /tmp/netron_svd_test
           /tmp/netron_svd_test
+          gcc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -g -Inative/netron_native/csrc \
+            native/netron_native/csrc/netron_decc.c \
+            native/netron_native/csrc/netron_decc_test.c -lm -o /tmp/netron_decc_test
+          /tmp/netron_decc_test
 
   native:
     name: native / py${{ matrix.python }} / ${{ matrix.os }}
@@ -106,7 +111,7 @@ jobs:
       - name: Verify native dispatch
         run: python -c "from early_agi._native import NATIVE_AVAILABLE; assert NATIVE_AVAILABLE"
       - name: Native parity and wiring tests
-        run: python -m pytest tests/test_reposearch.py tests/test_native_parity.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
+        run: python -m pytest tests/test_reposearch.py tests/test_native_parity.py tests/test_decc_parity.py tests/test_decc_ablation.py tests/test_coupling.py tests/test_cold_sink.py tests/test_cold_sink_wal.py tests/test_branch_race.py
       - name: Offline benchmark parity with native dispatch
         run: |
           python -m early_agi.bench --tasks 10 --k 4 --timeout 60 --compact --output native-report.json

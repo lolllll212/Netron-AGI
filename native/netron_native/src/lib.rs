@@ -1,3 +1,4 @@
+mod decc;
 mod reposearch;
 use std::collections::BTreeMap;
 use std::fs;
@@ -632,6 +633,7 @@ fn netron_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(walk_python_files, module)?)?;
     module.add_function(wrap_pyfunction!(scan_python_imports, module)?)?;
     module.add_function(wrap_pyfunction!(sha256_hex, module)?)?;
+    module.add_class::<decc::DeccGraph>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }
