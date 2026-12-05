@@ -119,10 +119,22 @@ def test_solve_governance_separates_area_vs_volume_law(tmp_path: Path) -> None:
     from early_agi.solve.governance import SolveGovernance
 
     sink = ColdSink(":memory:")
-    gov_decc = SolveGovernance(tmp_path, _StubMemory(sink), learning_mode="decc")
+    mem = _StubMemory(sink)
+    gov_decc = SolveGovernance(tmp_path, mem, learning_mode="decc")
     area_adapter = _StubAdapter()
     gov_decc.failed(area_adapter, 160, truncation_error=0.04)
-    assert area_adapter.tier == "fast"  # Stays on fast tier for area-law bug!
+    assert area_adapter.tier == "fast"  # Stays on fast tier for area-law patch/verify failure!
+    assert all(
+        not details.get("rollback", False) for directive, details in mem.events if directive == "RECALL_SINK"
+    )
+
+    stall_adapter = _StubAdapter()
+    gov_decc.failed(stall_adapter, 160, truncation_error=0.04, capability_failure=True)
+    assert stall_adapter.tier == "deep"  # Escalates immediately on fast-tier capability stall!
+    assert any(
+        directive == "SHIFT_COORDINATE" and details.get("reason") == "fast_capability_stall"
+        for directive, details in mem.events
+    )
 
     vol_adapter = _StubAdapter()
     gov_decc.failed(vol_adapter, 160, truncation_error=0.72)

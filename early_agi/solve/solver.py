@@ -307,9 +307,11 @@ def solve(
                                 raise PolicyError(replay["step_error"])
                         done = True
                         if memory:
-                            memory.event("RECALL_SINK", candidate=True)
+                            memory.event("RECALL_SINK", candidate=True, rollback=False)
 
                     consecutive_noop = 0
+                    seen_read_windows = set()
+                    capability_failure = False
                     for _ in range(0 if replaying else max_steps):
                         if time.monotonic() > deadline:
                             raise PolicyError("task time budget exceeded")
@@ -361,7 +363,8 @@ def solve(
                             result.observations.append({"step_error": problem})
                             consecutive_noop += 1
                         else:
-                            consecutive_noop = 0
+                            if not actions:
+                                consecutive_noop = 0
                             for action in actions:
                                 name = action.get("tool")
                                 if name not in {
@@ -371,8 +374,32 @@ def solve(
                                     "run_verification",
                                 }:
                                     raise PolicyError("tool not allowed")
+                                arguments = action.get("arguments", {})
+                                if not isinstance(arguments, dict):
+                                    arguments = {}
+                                if name == "read_lines":
+                                    read_path = arguments.get("path")
+                                    read_start = arguments.get("start", 1)
+                                    read_end = arguments.get("end", 100)
+                                    try:
+                                        read_key = (
+                                            None if read_path is None else str(read_path),
+                                            int(read_start),
+                                            int(read_end),
+                                        )
+                                    except (TypeError, ValueError):
+                                        read_key = (read_path, read_start, read_end)
+                                    if read_key in seen_read_windows:
+                                        problem = (
+                                            f"already read {read_path}:{read_start}-{read_end} in this attempt; "
+                                            "inspect another file or apply_hunk"
+                                        )
+                                        result.observations.append({"step_error": problem})
+                                        step_failed = True
+                                        consecutive_noop += 1
+                                        continue
                                 try:
-                                    observation = getattr(tools, name)(**action.get("arguments", {}))
+                                    observation = getattr(tools, name)(**arguments)
                                 except (TypeError, KeyError) as exc:
                                     if not live:
                                         raise
@@ -381,12 +408,12 @@ def solve(
                                     }
                                 entry = {"tool": name, "result": observation}
                                 if name == "read_lines" and isinstance(observation, str):
-                                    arguments = action.get("arguments", {})
                                     entry.update(
-                                        path=arguments.get("path"),
-                                        start=arguments.get("start", 1),
-                                        end=arguments.get("end", 100),
+                                        path=read_path,
+                                        start=read_start,
+                                        end=read_end,
                                     )
+                                    seen_read_windows.add(read_key)
                                 result.observations.append(entry)
                                 if isinstance(observation, dict) and observation.get("step_error"):
                                     # Recoverable tool miss (for example a hunk that
@@ -399,6 +426,7 @@ def solve(
                         # Two failures in a row without progress abort the attempt;
                         # the rollback path escalates the Gauge coordinate.
                         if consecutive_noop >= 2:
+                            capability_failure = True
                             raise PolicyError(f"two consecutive malformed/no-op steps: {problem}")
                         if response.get("done") and not step_failed:
                             done = True
@@ -446,7 +474,7 @@ def solve(
                     if memory:
                         memory.event("ROLLBACK", rollback=True, error=str(exc))
                     if governance and not replaying:
-                        governance.failed(router, result.tokens)
+                        governance.failed(router, result.tokens, capability_failure=capability_failure)
                     if isinstance(exc, BudgetError):
                         break
             if result.success:
