@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from early_agi.config import Settings
 from early_agi.core.cold_sink import ColdSink
 from early_agi.llm.client import LLMReply
 from early_agi.llm.router import DualTierRouter
@@ -628,3 +629,78 @@ def test_live_request_max_tokens_capped_at_4096(tmp_path):
     result = solve(tmp_path, "fix pricing total", router, max_tokens=30000)
     assert result.success, result.as_dict()
     assert router.dual.fast.kwargs[0]["max_tokens"] == 4096
+
+
+def test_decc_mode_escalates_on_attempt1_fast_capability_stall_and_trace_parity(tmp_path):
+    setup_repo(tmp_path)
+    router = adapter(
+        ["not json", {"done": False, "actions": []}],
+        [proposal("return sum(items)")],
+    )
+    result = solve(
+        tmp_path,
+        "fix pricing total",
+        router,
+        max_attempts=3,
+        max_tokens=20000,
+        settings=Settings(learning_mode="decc"),
+    )
+    assert result.success, result.as_dict()
+    assert result.attempts == 2 and result.rollbacks == 1
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 1
+    with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
+        trace = sink.trace(result.run_id)
+    assert trace["totals"]["rollbacks"] == result.rollbacks == 1
+    assert any(e["directive"] == "SHIFT_COORDINATE" and not e["rollback"] for e in trace["events"])
+
+
+def test_decc_mode_area_law_patch_failure_stays_fast_and_preserves_rollback_parity(tmp_path):
+    setup_repo(tmp_path)
+    router = adapter(
+        [proposal("return 0"), proposal("return sum(items)")],
+    )
+    result = solve(
+        tmp_path,
+        "fix pricing total",
+        router,
+        max_attempts=3,
+        max_tokens=20000,
+        settings=Settings(learning_mode="decc"),
+    )
+    assert result.success, result.as_dict()
+    assert result.attempts == 2 and result.rollbacks == 1
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 0
+    with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
+        trace = sink.trace(result.run_id)
+    assert trace["totals"]["rollbacks"] == result.rollbacks == 1
+    recalls = [e for e in trace["events"] if e["directive"] == "RECALL_SINK"]
+    assert recalls and all(not e["rollback"] for e in recalls)
+
+
+def test_duplicate_read_lines_injects_step_error_and_bails_out_to_deep_in_decc(tmp_path):
+    setup_repo(tmp_path)
+    read_same = {
+        "done": False,
+        "actions": [{"tool": "read_lines", "arguments": {"path": "pricing.py", "start": 1, "end": 100}}],
+    }
+    router = adapter(
+        [read_same, read_same, read_same],
+        [proposal("return sum(items)")],
+    )
+    result = solve(
+        tmp_path,
+        "fix pricing total",
+        router,
+        max_attempts=3,
+        max_tokens=20000,
+        settings=Settings(learning_mode="decc"),
+    )
+    assert result.success, result.as_dict()
+    assert result.attempts == 2 and result.rollbacks == 1
+    assert router.dual.fast.calls == 3 and router.dual.deep.calls == 1
+    third_fast = json.loads(router.dual.fast.messages[2][1]["content"])
+    expected_msg = "already read pricing.py:1-100 in this attempt; inspect another file or apply_hunk"
+    assert third_fast["observations"][-1] == {"step_error": expected_msg}
+    with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
+        trace = sink.trace(result.run_id)
+    assert trace["totals"]["rollbacks"] == result.rollbacks == 1

@@ -71,7 +71,14 @@ class SolveGovernance:
         trunc = self._truncation_error(truncation_error)
         return self.router.select(truncation_error=trunc)
 
-    def failed(self, adapter, tokens, *, truncation_error: float | None = None):
+    def failed(
+        self,
+        adapter,
+        tokens,
+        *,
+        truncation_error: float | None = None,
+        capability_failure: bool = False,
+    ):
         if self.learning_mode != "decc" or self.router is None:
             self.event("RECALL_SINK", rollback=False)
             eta, directive = self.vm.kernel.governor.evaluate(
@@ -106,21 +113,25 @@ class SolveGovernance:
             CognitiveStepCost(discarded_tokens=tokens, tool_cost=1),
             report,
         )
-        # Dual-entropy gating owns DECC escalation: shift on SVD/memory flag or if deep arm wins.
-        should_shift = bool(flags & DECC_FLAG_NEED_SHIFT) or next_arm == "shift_deep"
+        fast_tier_stall = bool(capability_failure) and getattr(adapter, "tier", None) == "fast"
+        # Dual-entropy gating owns DECC escalation for patch failures, while fast-tier
+        # format/no-op/duplicate-read aborts escalate immediately to the deep tier.
+        should_shift = fast_tier_stall or bool(flags & DECC_FLAG_NEED_SHIFT) or next_arm == "shift_deep"
         if should_shift:
-            self.event(
-                "SHIFT_COORDINATE",
-                eta_cog=eta,
-                tier="deep",
-                truncation_error=round(trunc, 6),
-                entropy=round(float(h_norm), 6),
-            )
+            details: dict[str, object] = {
+                "eta_cog": eta,
+                "tier": "deep",
+                "truncation_error": round(trunc, 6),
+                "entropy": round(float(h_norm), 6),
+            }
+            if fast_tier_stall:
+                details["reason"] = "fast_capability_stall"
+            self.event("SHIFT_COORDINATE", **details)
             adapter.shift()
         else:
             self.event(
                 "RECALL_SINK",
-                rollback=True,
+                rollback=False,
                 eta_cog=eta,
                 tier="fast",
                 next_action=next_arm,
