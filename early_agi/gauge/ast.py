@@ -111,6 +111,36 @@ class RaceStmt:
     gates: list[str]
     winner: str
     span: Span
+    # Scoped resource escrow: ``escrow(share=..., eta_floor=..., max_depth=...,
+    # min_tokens=...)``.  Empty dict means the race runs without escrow.  Values
+    # stay as AST expressions; the checker owns the numeric invariants.
+    escrow: dict[str, Expr] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class CommitStmt:
+    """Trust-boundary commit gate: ``commit_iff <certificate expr>``.
+
+    The winner's work is committed only when the referenced certificate proves
+    (status PROVED); REFUTED/UNKNOWN route control to the enclosing ``on_fail``
+    body.  Never commits otherwise.
+    """
+
+    cert: Expr
+    span: Span
+
+
+@dataclass(frozen=True, slots=True)
+class FailHandler:
+    """Recovery block: ``on_fail { uncall; }``.
+
+    Body is restricted to ``uncall`` statements by the checker; the runtime
+    reclaims unspent escrow, drops the worktree, appends the failure to the
+    ColdSink, and cancels the losing DECC edge.
+    """
+
+    body: list[Statement]
+    span: Span
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,7 +153,7 @@ class CollapseStmt:
 
 @dataclass(frozen=True, slots=True)
 class UncallStmt:
-    transform: str
+    transform: str | None  # None = bare scope unwind inside an on_fail body
     args: list[Expr]
     span: Span
 
@@ -210,10 +240,12 @@ __all__ = [
     "BinaryExpr",
     "CallExpr",
     "CollapseStmt",
+    "CommitStmt",
     "Declaration",
     "EvolveStmt",
     "Expr",
     "ExprStmt",
+    "FailHandler",
     "GateDecl",
     "GovernDecl",
     "IdentExpr",

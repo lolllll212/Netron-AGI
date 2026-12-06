@@ -10,6 +10,7 @@ mutation.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -82,6 +83,14 @@ class ThermodynamicGovernor:
     probe_pending: bool = False
     exploration_budget: int = 0
     last_thresholds: AdaptiveThresholds | None = None
+    # Zero means unlimited legacy accounting.  Positive budgets are shared by
+    # the parent and every escrowed child race.
+    token_budget: int = 0
+    token_spent: int = 0
+    token_escrow: int = 0
+    tool_budget: float = 0.0
+    tool_spent: float = 0.0
+    tool_escrow: float = 0.0
 
     def enable_plasticity(
         self,
@@ -243,6 +252,111 @@ class ThermodynamicGovernor:
         if self.last_thresholds is not None:
             self.last_thresholds = replace(self.last_thresholds, should_probe_first=False)
 
+    @property
+    def token_remaining(self) -> int | None:
+        if self.token_budget <= 0:
+            return None
+        return max(0, self.token_budget - self.token_spent - self.token_escrow)
+
+    @property
+    def tool_remaining(self) -> float | None:
+        if self.tool_budget <= 0.0:
+            return None
+        return max(0.0, self.tool_budget - self.tool_spent - self.tool_escrow)
+
+    def reserve_escrow(self, tokens: int = 0, tool_cost: float = 0.0) -> dict[str, float | int]:
+        """Reserve parent resources before a child race starts."""
+
+        tokens = int(tokens)
+        tool_cost = float(tool_cost)
+        if tokens < 0 or not math.isfinite(tool_cost) or tool_cost < 0.0:
+            raise ValueError("escrow reservation must be finite and non-negative")
+        if self.token_remaining is not None and tokens > self.token_remaining:
+            raise ValueError("token escrow exceeds the parent budget")
+        if self.tool_remaining is not None and tool_cost > self.tool_remaining:
+            raise ValueError("tool escrow exceeds the parent budget")
+        self.token_escrow += tokens
+        self.tool_escrow += tool_cost
+        return {"tokens": tokens, "tool_cost": tool_cost}
+
+    def _release_escrow(
+        self,
+        *,
+        reserved_tokens: int,
+        spent_tokens: int,
+        reserved_tool_cost: float,
+        spent_tool_cost: float,
+        status: str,
+    ) -> dict[str, float | int | str]:
+        reserved_tokens = int(reserved_tokens)
+        spent_tokens = int(spent_tokens)
+        reserved_tool_cost = float(reserved_tool_cost)
+        spent_tool_cost = float(spent_tool_cost)
+        values = (reserved_tool_cost, spent_tool_cost)
+        if (
+            reserved_tokens < 0
+            or spent_tokens < 0
+            or any(not math.isfinite(value) or value < 0.0 for value in values)
+        ):
+            raise ValueError("escrow settlement must be finite and non-negative")
+        if reserved_tokens > 0 and spent_tokens > reserved_tokens:
+            raise ValueError("child token spend exceeds its escrow reservation")
+        if reserved_tool_cost > 0.0 and spent_tool_cost > reserved_tool_cost:
+            raise ValueError("child tool spend exceeds its escrow reservation")
+        next_token_escrow = max(0, self.token_escrow - reserved_tokens)
+        next_tool_escrow = max(0.0, self.tool_escrow - reserved_tool_cost)
+        next_token_spent = self.token_spent + spent_tokens
+        next_tool_spent = self.tool_spent + spent_tool_cost
+        if self.token_budget > 0 and next_token_spent + next_token_escrow > self.token_budget:
+            raise ValueError("parent and child token spend exceeds the parent budget")
+        if self.tool_budget > 0.0 and next_tool_spent + next_tool_escrow > self.tool_budget:
+            raise ValueError("parent and child tool spend exceeds the parent budget")
+        self.token_escrow = next_token_escrow
+        self.tool_escrow = next_tool_escrow
+        self.token_spent = next_token_spent
+        self.tool_spent = next_tool_spent
+        return {
+            "tokens": max(0, reserved_tokens - spent_tokens),
+            "tool_cost": max(0.0, reserved_tool_cost - spent_tool_cost),
+            "status": status,
+        }
+
+    def settle_escrow(
+        self,
+        *,
+        reserved_tokens: int,
+        spent_tokens: int,
+        reserved_tool_cost: float = 0.0,
+        spent_tool_cost: float = 0.0,
+    ) -> dict[str, float | int | str]:
+        """Charge actual child spend and return the unspent reservation."""
+
+        return self._release_escrow(
+            reserved_tokens=reserved_tokens,
+            spent_tokens=spent_tokens,
+            reserved_tool_cost=reserved_tool_cost,
+            spent_tool_cost=spent_tool_cost,
+            status="spent",
+        )
+
+    def reclaim_escrow(
+        self,
+        *,
+        reserved_tokens: int,
+        spent_tokens: int = 0,
+        reserved_tool_cost: float = 0.0,
+        spent_tool_cost: float = 0.0,
+    ) -> dict[str, float | int | str]:
+        """Release a failed child's reservation without rolling back real spend."""
+
+        return self._release_escrow(
+            reserved_tokens=reserved_tokens,
+            spent_tokens=spent_tokens,
+            reserved_tool_cost=reserved_tool_cost,
+            spent_tool_cost=spent_tool_cost,
+            status="reclaimed",
+        )
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "eta": self.last_eta,
@@ -295,4 +409,8 @@ class ThermodynamicGovernor:
         self.probe_pending = False
         self.exploration_budget = 0
         self.last_thresholds = None
+        self.token_spent = 0
+        self.token_escrow = 0
+        self.tool_spent = 0.0
+        self.tool_escrow = 0.0
         self.regulator.reset()

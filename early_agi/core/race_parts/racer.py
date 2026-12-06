@@ -408,8 +408,9 @@ def run_branch_race(
     branches: Sequence[str] | None = None,
     gates: Sequence[str] | None = None,
     sandbox_parent: str | Path | None = None,
+    commit_winner: bool = True,
 ) -> BranchRaceResult:
-    """Race 2-4 offline branches and commit at most one green WAL winner."""
+    """Race branches; optionally defer the winner lease claim to a trust gate."""
     active_trigger = str(trigger or config.trigger)
     if active_trigger not in RACE_TRIGGERS:
         raise ValueError(f"branch race trigger must be one of {sorted(RACE_TRIGGERS)}")
@@ -527,7 +528,7 @@ def run_branch_race(
                 eta_cog=winner.eta_cog,
                 scope=winner_scope,
             )
-            if winner.lease_id:
+            if winner.lease_id and commit_winner:
                 active_sink.claim_winner(
                     winner.lease_id,
                     winner_hash=winner_hash,

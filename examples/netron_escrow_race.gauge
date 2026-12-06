@@ -1,0 +1,33 @@
+// Escrowed spectral-partition race with a trust-boundary commit gate.
+//
+// The race reserves a bounded share of the token budget (escrow), names a
+// read-only verification extern op alongside the gates, and refuses to run
+// unless the hard spawn-depth cap and token floor hold.  The winner's work
+// crosses the trust boundary only when its certificate proves (PROVED);
+// REFUTED feeds CEGIS feedback to the router, and anything else aborts into
+// on_fail: unspent escrow is reclaimed, the failure is appended to the
+// ColdSink, and the losing DECC edge is cancelled.  The WAL is never rolled
+// back.
+scale L0 -> L2
+
+manifold fix : PatchSpace {
+}
+
+gate syntax_valid(): true
+gate tests_passing(): true
+
+extern op branch_a() deforms(none) commutes(none) after()
+extern op branch_b() deforms(none) commutes(none) after()
+extern op verify_disjoint_footprints() deforms(none) commutes(none) after()
+
+govern eta_min = 0.15, chi_max = 4 {
+    on frustration {
+        race [branch_a, branch_b] under [syntax_valid, verify_disjoint_footprints] escrow(share=0.4, eta_floor=eta_high, max_depth=2, min_tokens=2000) -> winner
+        commit_iff winner.cert
+    }
+    on_fail {
+        uncall;
+    }
+    evolve fix under [syntax_valid, tests_passing]
+    collapse(fix) -> sink
+}

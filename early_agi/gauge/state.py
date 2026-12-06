@@ -111,6 +111,13 @@ class GaugeExecutionState:
         self.novelty_score = 0.0
         self.distilled_constraints: list[str] = []
         self.plasticity: dict[str, Any] = {}
+        # Escrowed-race bookkeeping: winner certificates for commit gates and
+        # the hard spawn-depth counter (checker enforces max_depth <= 2).
+        self.race_winners: dict[str, dict[str, Any]] = {}
+        self.spawn_depth = 0
+        # Registered by child-spawn integrations that outlive the opcode call.
+        # The common failure path always releases them before reclaiming escrow.
+        self.child_sandboxes: list[dict[str, Any]] = []
 
     def scan_workspace(self) -> WorkspaceView:
         scanner = RepoScanner(self.vm.root, max_files=self.vm.settings.max_files)

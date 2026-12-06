@@ -34,6 +34,30 @@ def test_race_commits_green_winner_and_archives_losers(tmp_path):
     assert before == {p: (root / p).read_text() for p in fixture.editable_paths}
 
 
+def test_gauge_can_defer_winner_lease_claim_to_commit_iff(tmp_path):
+    fixture = builtin_fixtures()[0]
+    root = tmp_path / "workspace"
+    write_workspace(fixture, root)
+    before = {path: (root / path).read_text() for path in fixture.editable_paths}
+    config = RaceConfig(
+        fixture=RaceFixtureSpec.from_fixture(fixture),
+        branches=("a", "b"),
+        executor="thread",
+        mera_path=":memory:",
+    )
+    with ColdSink(":memory:") as sink:
+        result = run_branch_race(source_root=root, config=config, sink=sink, commit_winner=False)
+        assert result.winner is not None
+        assert result.winner_hash
+        assert sink.leases(status="COMMITTED") == []
+        # Only the Gauge commit gate performs this lease transition.
+        sink.claim_winner(
+            result.winner.lease_id, winner_hash=result.winner_hash, eta_cog=result.winner.eta_cog
+        )
+        assert len(sink.leases(status="COMMITTED")) == 1
+    assert before == {path: (root / path).read_text() for path in fixture.editable_paths}
+
+
 @pytest.mark.parametrize("branches", [("a",), ("a", "a"), ("a", "b", "c", "d", "e")])
 def test_invalid_branch_sets_rejected(tmp_path, branches):
     config = RaceConfig(fixture=RaceFixtureSpec.from_fixture(builtin_fixtures()[0]), branches=branches)

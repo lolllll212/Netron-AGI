@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Gauge escrowed racing and trust-boundary commits (Stage 1)
+
+- Add three minimal Gauge grammar extensions: `escrow(...)` keyword modifier on
+  `race`, `commit_iff <expr>` trust-boundary gate, and recovery-only
+  `on_fail { uncall; }` blocks; optional `;` statement terminators.
+- Enforce escrow invariants statically in `checker.py` (share in `(0, 1]`,
+  hard spawn-depth cap 2, token floor, read-only verification extern op
+  required) and at runtime via `RACE_BRANCHES` refusal into the fail path.
+- Add `COMMIT_GATE` opcode: commit only on certificate `PROVED`; `REFUTED`
+  emits CEGIS feedback, `UNKNOWN`/missing certificates abort. The shared fail
+  path reclaims unspent escrow, appends the failure to the ColdSink (WAL never
+  rolled back) and cancels losing DECC edges when a schedule is attached.
+- Add side-effect-aware bare `uncall;` trap-scope unwind; document the syntax
+  in `docs/gauge.md` and `examples/netron_escrow_race.gauge`.
+
 ### Persistent repository search
 
 - Add `.netron/index/` metadata-incremental Python fallback indexing with BM25,

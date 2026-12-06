@@ -103,6 +103,8 @@ class RaceConfig:
     model: str = ""
     seed: int = 0
     max_tokens_per_branch: int = 4096
+    # Optional tool-call escrow; zero preserves legacy unlimited accounting.
+    max_tool_cost_per_branch: float = 0.0
     max_workers: int = 4
     executor: str = "process"
     timeout_s: float = 60.0
