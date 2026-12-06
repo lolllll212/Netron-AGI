@@ -1,5 +1,6 @@
 mod decc;
 mod reposearch;
+mod verify;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -633,6 +634,12 @@ fn netron_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(walk_python_files, module)?)?;
     module.add_function(wrap_pyfunction!(scan_python_imports, module)?)?;
     module.add_function(wrap_pyfunction!(sha256_hex, module)?)?;
+    module.add_function(wrap_pyfunction!(verify::wp_interval_arith, module)?)?;
+    module.add_function(wrap_pyfunction!(verify::wp_div_guard, module)?)?;
+    module.add_function(wrap_pyfunction!(verify::wp_index_guard, module)?)?;
+    module.add_function(wrap_pyfunction!(verify::wp_none_guard, module)?)?;
+    module.add_function(wrap_pyfunction!(verify::wp_commit_guard, module)?)?;
+    module.add_function(wrap_pyfunction!(verify::wp_obligation_digest, module)?)?;
     module.add_class::<decc::DeccGraph>()?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

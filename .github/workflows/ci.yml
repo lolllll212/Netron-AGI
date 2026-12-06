@@ -81,6 +81,19 @@ jobs:
             native/netron_native/csrc/netron_decc.c \
             native/netron_native/csrc/netron_decc_test.c -lm -o /tmp/netron_decc_test
           /tmp/netron_decc_test
+          gcc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -g -Inative/netron_native/csrc \
+            native/netron_native/csrc/netron_hash.c \
+            native/netron_native/csrc/netron_wp.c \
+            native/netron_native/csrc/netron_wp_test.c -lm -o /tmp/netron_wp_test
+          /tmp/netron_wp_test
+          gcc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -g -Inative/netron_native/csrc \
+            native/netron_native/csrc/netron_decc.c \
+            native/netron_native/csrc/netron_decc_verify.c \
+            native/netron_native/csrc/netron_decc_verify_test.c -lm \
+            -o /tmp/netron_decc_verify_test
+          /tmp/netron_decc_verify_test
 
   native:
     name: native / py${{ matrix.python }} / ${{ matrix.os }}

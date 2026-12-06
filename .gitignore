@@ -24,3 +24,7 @@ native/netron_native/target/
 *.sqlite3-shm
 *.db-wal
 *.db-shm
+
+# Runtime / benchmark result artifacts (regenerated, never source)
+tmp-live/
+benchmarks/live-eval/*.json

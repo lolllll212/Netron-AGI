@@ -5,10 +5,16 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/netron_svd.h");
     println!("cargo:rerun-if-changed=csrc/netron_decc.c");
     println!("cargo:rerun-if-changed=csrc/netron_decc.h");
+    println!("cargo:rerun-if-changed=csrc/netron_decc_verify.c");
+    println!("cargo:rerun-if-changed=csrc/netron_decc_verify.h");
+    println!("cargo:rerun-if-changed=csrc/netron_wp.c");
+    println!("cargo:rerun-if-changed=csrc/netron_wp.h");
     cc::Build::new()
         .file("csrc/netron_hash.c")
         .file("csrc/netron_svd.c")
         .file("csrc/netron_decc.c")
+        .file("csrc/netron_decc_verify.c")
+        .file("csrc/netron_wp.c")
         .include("csrc")
         .flag_if_supported("-std=c99")
         .warnings(true)

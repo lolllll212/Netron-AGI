@@ -1,0 +1,757 @@
+"""V3 effect/data footprint verification.
+
+V3 answers the question V0 cannot: *which externally visible effects and which
+parameter-derived values does this changed function actually touch?*  It builds
+an interprocedural read/write/effect footprint for the candidate, follows local
+helper calls (bounded), and checks the declared :class:`SpecContract` footprint.
+
+The analyzer is deliberately conservative.  An external call it cannot classify
+makes the forbidden-effect obligation ``UNKNOWN`` rather than a false ``PROVED``;
+a forbidden effect is a hard ``REFUTED``.  Local helpers are resolved from the
+module so ordinary internal calls can still be proved.
+"""
+
+from __future__ import annotations
+
+import ast
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
+
+from .certificate import Obligation, ObligationKind, Verdict
+from .delta_ir import FunctionSlice
+from .obligations import FORBIDDEN_EFFECTS, SpecContract, classify_effects
+
+__all__ = [
+    "Footprint",
+    "FootprintAnalyzer",
+    "FootprintResult",
+    "analyze_footprint",
+    "footprint_of",
+]
+
+_PURE_BUILTINS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "bytearray",
+        "bytes",
+        "callable",
+        "chr",
+        "complex",
+        "dict",
+        "divmod",
+        "enumerate",
+        "filter",
+        "float",
+        "format",
+        "frozenset",
+        "getattr",
+        "hasattr",
+        "hash",
+        "hex",
+        "id",
+        "int",
+        "isinstance",
+        "issubclass",
+        "iter",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "next",
+        "oct",
+        "ord",
+        "pow",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "slice",
+        "sorted",
+        "str",
+        "sum",
+        "tuple",
+        "type",
+        "zip",
+    }
+)
+_PURE_PREFIXES = (
+    "math.",
+    "cmath.",
+    "json.",
+    "re.",
+    "hashlib.",
+    "hmac.",
+    "base64.",
+    "binascii.",
+    "itertools.",
+    "functools.",
+    "collections.",
+    "operator.",
+    "typing.",
+    "dataclasses.",
+    "enum.",
+    "decimal.",
+    "fractions.",
+    "statistics.",
+    "string.",
+    "textwrap.",
+    "struct.",
+    "uuid.",
+    "time.monotonic",
+    "time.perf_counter",
+    "time.time",
+)
+_KNOWN_EFFECTFUL = frozenset(
+    {
+        "open",
+        "print",
+        "input",
+        "os.remove",
+        "os.unlink",
+        "os.rename",
+        "os.mkdir",
+        "os.makedirs",
+        "shutil.copy",
+        "shutil.copyfile",
+        "shutil.move",
+        "shutil.rmtree",
+        "subprocess.run",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "subprocess.Popen",
+        "socket.socket",
+        "socket.create_connection",
+    }
+)
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze(item) for item in sorted(value, key=repr))
+    return value
+
+
+def _dotted(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        root = _dotted(node.value)
+        return f"{root}.{node.attr}" if root else node.attr
+    if isinstance(node, ast.Subscript):
+        return _dotted(node.value)
+    if isinstance(node, ast.Starred):
+        return _dotted(node.value)
+    if isinstance(node, ast.Call):
+        return _dotted(node.func)
+    return ""
+
+
+def _const_truth(node: ast.AST | None) -> bool | None:
+    if isinstance(node, ast.Constant):
+        if node.value is None:
+            return False
+        if isinstance(node.value, (bool, int, float, str, bytes)):
+            return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        value = _const_truth(node.operand)
+        return None if value is None else not value
+    return None
+
+
+@dataclass(frozen=True)
+class Footprint:
+    reads: frozenset[str] = frozenset()
+    writes: frozenset[str] = frozenset()
+    effects: frozenset[str] = frozenset()
+    calls: frozenset[str] = frozenset()
+    params: tuple[str, ...] = ()
+    used_params: frozenset[str] = frozenset()
+    returns: tuple[str, ...] = ()
+    unknown_calls: frozenset[str] = frozenset()
+    loops: bool = False
+    recursive: bool = False
+
+    @property
+    def unused_params(self) -> tuple[str, ...]:
+        return tuple(name for name in self.params if name not in self.used_params)
+
+    @property
+    def has_external_effects(self) -> bool:
+        return bool(self.effects)
+
+    @property
+    def unknown_effect_risk(self) -> bool:
+        return bool(self.unknown_calls)
+
+    def merge(self, other: Footprint) -> Footprint:
+        return Footprint(
+            reads=self.reads | other.reads,
+            writes=self.writes | other.writes,
+            effects=self.effects | other.effects,
+            calls=self.calls | other.calls,
+            params=self.params if self.params else other.params,
+            used_params=self.used_params | other.used_params,
+            returns=self.returns + other.returns,
+            unknown_calls=self.unknown_calls | other.unknown_calls,
+            loops=self.loops or other.loops,
+            recursive=self.recursive or other.recursive,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "reads": sorted(self.reads),
+            "writes": sorted(self.writes),
+            "effects": sorted(self.effects),
+            "calls": sorted(self.calls),
+            "params": list(self.params),
+            "used_params": sorted(self.used_params),
+            "unused_params": list(self.unused_params),
+            "returns": list(self.returns),
+            "unknown_calls": sorted(self.unknown_calls),
+            "loops": self.loops,
+            "recursive": self.recursive,
+        }
+
+
+@dataclass(frozen=True)
+class FootprintResult:
+    footprint: Footprint = field(default_factory=Footprint)
+    before: Footprint | None = None
+    obligations: tuple[Obligation, ...] = ()
+    elapsed_ms: float = 0.0
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+    def status(self, kind: str) -> Verdict:
+        for obligation in self.obligations:
+            if obligation.kind == kind:
+                return obligation.status
+        return Verdict.UNKNOWN
+
+    @property
+    def proved(self) -> bool:
+        return bool(self.obligations) and all(item.status is Verdict.PROVED for item in self.obligations)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "footprint": self.footprint.as_dict(),
+            "before": self.before.as_dict() if self.before else None,
+            "obligations": [item.as_dict() for item in self.obligations],
+            "elapsed_ms": self.elapsed_ms,
+            "metadata": dict(self.metadata),
+        }
+
+
+class _Builder:
+    def __init__(
+        self,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        module_functions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+        *,
+        depth: int = 0,
+        memo: dict[str, Footprint] | None = None,
+        stack: tuple[str, ...] = (),
+        assume_pure: frozenset[str] = frozenset(),
+    ) -> None:
+        self.function = function
+        self.module_functions = module_functions
+        self.depth = depth
+        self.memo = memo if memo is not None else {}
+        self.stack = stack
+        self.assume_pure = assume_pure
+        self.reads: set[str] = set()
+        self.writes: set[str] = set()
+        self.effects: set[str] = set()
+        self.calls: set[str] = set()
+        self.unknown_calls: set[str] = set()
+        self.used_params: set[str] = set()
+        self.returns: list[str] = []
+        self.params = tuple(
+            argument.arg
+            for argument in [
+                *function.args.posonlyargs,
+                *function.args.args,
+                *function.args.kwonlyargs,
+            ]
+        )
+        self.aliases: dict[str, str] = {}
+        self.derived: dict[str, set[str]] = {}
+        self.globals: set[str] = set()
+        self.loops = False
+        self.recursive = False
+
+    # -- names -----------------------------------------------------------
+    def _canonical(self, name: str) -> str:
+        seen: set[str] = set()
+        while name in self.aliases and name not in seen:
+            seen.add(name)
+            name = self.aliases[name]
+        return name
+
+    def _param_root(self, name: str) -> str | None:
+        canonical = self._canonical(name)
+        root = canonical.split(".", 1)[0]
+        if root in self.params:
+            return root
+        for param in self.derived.get(name, ()):
+            if param in self.params:
+                return param
+        return None
+
+    def read(self, node: ast.AST | None) -> set[str]:
+        if node is None:
+            return set()
+        found: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                canonical = self._canonical(child.id)
+                found.add(canonical)
+                root = self._param_root(child.id)
+                if root:
+                    self.used_params.add(root)
+                for param in self.derived.get(child.id, ()):
+                    self.used_params.add(param)
+            elif isinstance(child, ast.Attribute) and isinstance(child.ctx, ast.Load):
+                found.add(self._canonical(_dotted(child)))
+        self.reads.update(found)
+        return found
+
+    def expression(self, node: ast.AST | None) -> set[str]:
+        """Read names and resolve every call nested anywhere in an expression."""
+
+        if node is None:
+            return set()
+        found = self.read(node)
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call):
+                self.call(child)
+        return found
+
+    def write(self, target: ast.AST, value: ast.AST | None = None) -> None:
+        if isinstance(target, ast.Name):
+            name = target.id
+            if name in self.globals:
+                self.writes.add(name)
+            derived: set[str] = set()
+            if value is not None:
+                for child in ast.walk(value):
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                        root = self._param_root(child.id)
+                        if root:
+                            derived.add(root)
+                        derived.update(self.derived.get(child.id, ()))
+                canonical = self._canonical(_dotted(value)) if isinstance(value, (ast.Name, ast.Attribute)) else ""
+            else:
+                canonical = ""
+            if canonical and canonical != name:
+                self.aliases[name] = canonical
+            else:
+                self.aliases.pop(name, None)
+            self.derived[name] = derived
+            return
+        dotted = self._canonical(_dotted(target))
+        if dotted:
+            self.writes.add(dotted)
+            root = dotted.split(".", 1)[0]
+            if root in self.params:
+                self.used_params.add(root)
+        if isinstance(target, ast.Subscript):
+            self.read(target.value)
+            self.read(target.slice)
+
+    def metrics(self) -> Footprint:
+        return Footprint(
+            reads=frozenset(self.reads),
+            writes=frozenset(self.writes),
+            effects=frozenset(self.effects),
+            calls=frozenset(self.calls),
+            params=self.params,
+            used_params=frozenset(self.used_params),
+            returns=tuple(self.returns),
+            unknown_calls=frozenset(self.unknown_calls),
+            loops=self.loops,
+            recursive=self.recursive,
+        )
+
+    # -- effects ---------------------------------------------------------
+    def call(self, node: ast.Call) -> None:
+        name = _dotted(node.func)
+        self.calls.add(name)
+        for argument in [*node.args, *(keyword.value for keyword in node.keywords)]:
+            self.read(argument)
+        self.read(node.func)
+        effects = set(classify_effects(node))
+        if not effects:
+            if name == "print":
+                effects.add("io.write")
+            elif name == "input":
+                effects.add("io.read")
+            elif name.startswith("logging."):
+                effects.add("log.write")
+        self.effects.update(effects)
+        if isinstance(node.func, ast.Name) and node.func.id in self.module_functions:
+            callee_name = node.func.id
+            if callee_name in self.stack:
+                self.recursive = True
+                return
+            if self.depth >= 8:
+                self.unknown_calls.add(callee_name)
+                return
+            callee = self.module_functions[callee_name]
+            key = callee_name
+            if key in self.memo:
+                merged = self.memo[key]
+            else:
+                child = _Builder(
+                    callee,
+                    self.module_functions,
+                    depth=self.depth + 1,
+                    memo=self.memo,
+                    stack=(*self.stack, callee_name),
+                    assume_pure=self.assume_pure,
+                )
+                child.walk(callee.body)
+                merged = child.metrics()
+                self.memo[key] = merged
+            # Parameters of the callee are bound by the caller, so only merge
+            # the callee's global/attribute reads and observable effects.
+            self.reads.update(item for item in merged.reads if "." in item)
+            self.writes.update(merged.writes)
+            self.effects.update(merged.effects)
+            self.unknown_calls.update(merged.unknown_calls)
+            self.calls.update(merged.calls)
+            return
+        if not effects and not self._known_pure(name):
+            self.unknown_calls.add(name)
+
+    def _known_pure(self, name: str) -> bool:
+        if not name:
+            return True
+        short = name.rsplit(".", 1)[-1]
+        if name in self.assume_pure or short in self.assume_pure:
+            return True
+        if name in _KNOWN_EFFECTFUL or short in _KNOWN_EFFECTFUL:
+            return False
+        if name in _PURE_BUILTINS or short in _PURE_BUILTINS:
+            return True
+        return name.startswith(_PURE_PREFIXES)
+
+    # -- statements ------------------------------------------------------
+    def walk(self, statements: Sequence[ast.stmt]) -> None:
+        for statement in statements:
+            self.statement(statement)
+
+    def statement(self, statement: ast.stmt) -> None:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(statement, ast.Assign):
+            self.expression(statement.value)
+            for target in statement.targets:
+                self.write(target, statement.value)
+            return
+        if isinstance(statement, ast.AnnAssign):
+            if statement.value is not None:
+                self.expression(statement.value)
+                self.write(statement.target, statement.value)
+            return
+        if isinstance(statement, ast.AugAssign):
+            self.expression(statement.target)
+            self.expression(statement.value)
+            self.write(statement.target, statement.value)
+            return
+        if isinstance(statement, ast.Expr):
+            self.expression(statement.value)
+            return
+        if isinstance(statement, ast.Return):
+            self.expression(statement.value)
+            self.returns.append(_source_text(statement.value))
+            return
+        if isinstance(statement, ast.Raise):
+            self.expression(statement.exc)
+            return
+        if isinstance(statement, ast.Assert):
+            self.expression(statement.test)
+            self.expression(statement.msg)
+            return
+        if isinstance(statement, ast.If):
+            self.expression(statement.test)
+            truth = _const_truth(statement.test)
+            if truth is True:
+                self.walk(statement.body)
+            elif truth is False:
+                self.walk(statement.orelse)
+            else:
+                self.walk(statement.body)
+                self.walk(statement.orelse)
+            return
+        if isinstance(statement, (ast.For, ast.AsyncFor)):
+            self.loops = True
+            self.expression(statement.iter)
+            self.write(statement.target)
+            self.walk(statement.body)
+            self.walk(statement.orelse)
+            return
+        if isinstance(statement, ast.While):
+            self.loops = True
+            self.expression(statement.test)
+            truth = _const_truth(statement.test)
+            if truth is not False:
+                self.walk(statement.body)
+            self.walk(statement.orelse)
+            return
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
+            for item in statement.items:
+                self.expression(item.context_expr)
+                if item.optional_vars is not None:
+                    self.write(item.optional_vars)
+            self.walk(statement.body)
+            return
+        if isinstance(statement, ast.Try) or type(statement).__name__ == "TryStar":
+            self.walk(statement.body)
+            for handler in statement.handlers:
+                self.expression(handler.type)
+                if handler.name:
+                    self.write(ast.Name(id=handler.name, ctx=ast.Store()))
+                self.walk(handler.body)
+            self.walk(statement.orelse)
+            self.walk(statement.finalbody)
+            return
+        if isinstance(statement, ast.Match):
+            self.expression(statement.subject)
+            for case in statement.cases:
+                if case.guard is not None:
+                    self.expression(case.guard)
+                self.walk(case.body)
+            return
+        if isinstance(statement, (ast.Global, ast.Nonlocal)):
+            self.globals.update(statement.names)
+            return
+        if isinstance(statement, (ast.Break, ast.Continue, ast.Pass)):
+            return
+        for child in ast.iter_child_nodes(statement):
+            if isinstance(child, ast.expr):
+                self.expression(child)
+
+
+def _source_text(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    try:
+        return ast.unparse(node)
+    except Exception:
+        return ""
+
+
+def _module_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    return {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _resolve(
+    function: FunctionSlice | ast.FunctionDef | ast.AsyncFunctionDef | str,
+    source: str | None,
+    module_source: str | None,
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, str, str]:
+    if isinstance(function, FunctionSlice):
+        function_source = source or function.after_source or function.before_source
+        module_text = module_source or function_source
+        tree = ast.parse(function_source)
+        candidates = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function.name
+        ]
+        if not candidates:
+            raise ValueError("delta slice contains no function body")
+        return candidates[0], function_source, module_text
+    if isinstance(function, str):
+        text = function
+        tree = ast.parse(text)
+        node = next(
+            (item for item in ast.walk(tree) if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))),
+            None,
+        )
+        if node is None:
+            raise ValueError("source contains no function")
+        return node, text, module_source or text
+    return function, source or ast.unparse(function), module_source or source or ast.unparse(function)
+
+
+class FootprintAnalyzer:
+    """Compute and check V3 footprints."""
+
+    def __init__(
+        self,
+        *,
+        assume_pure: Iterable[str] = (),
+        forbidden_effects: Iterable[str] = FORBIDDEN_EFFECTS,
+    ) -> None:
+        self.assume_pure = frozenset(assume_pure)
+        self.forbidden_effects = frozenset(forbidden_effects)
+
+    def footprint(
+        self,
+        function: FunctionSlice | ast.FunctionDef | ast.AsyncFunctionDef | str,
+        *,
+        source: str | None = None,
+        module_source: str | None = None,
+    ) -> Footprint:
+        node, function_source, module_text = _resolve(function, source, module_source)
+        tree = ast.parse(module_text)
+        module_functions = _module_functions(tree)
+        builder = _Builder(
+            node,
+            module_functions,
+            assume_pure=self.assume_pure,
+        )
+        builder.walk(node.body)
+        return builder.metrics()
+
+    def check(
+        self,
+        function: FunctionSlice | ast.FunctionDef | ast.AsyncFunctionDef | str,
+        *,
+        source: str | None = None,
+        module_source: str | None = None,
+        spec: SpecContract | None = None,
+        required_params: Iterable[str] = (),
+        before: Footprint | None = None,
+        subject: str = "",
+    ) -> FootprintResult:
+        started = time.perf_counter()
+        node, function_source, module_text = _resolve(function, source, module_source)
+        footprint = self.footprint(function, source=function_source, module_source=module_text)
+        allowed = spec.allowed_effects if spec is not None else None
+        forbidden = set(self.forbidden_effects)
+        if spec is not None:
+            forbidden |= set(spec.forbidden_effects)
+            required = tuple(required_params) or spec.params_for("", node.name)
+        else:
+            required = tuple(required_params)
+        obligations: list[Obligation] = []
+        effects = set(footprint.effects)
+        bad = effects & forbidden
+        outside = set() if allowed is None else effects - set(allowed)
+        unknown = set(footprint.unknown_calls)
+        if bad:
+            status = Verdict.REFUTED
+            detail = f"forbidden effects: {sorted(bad)}"
+        elif outside:
+            status = Verdict.REFUTED
+            detail = f"effects outside declared footprint: {sorted(outside)}"
+        elif unknown:
+            status = Verdict.UNKNOWN
+            detail = f"unclassified external calls may have effects: {sorted(unknown)}"
+        else:
+            status = Verdict.PROVED
+            detail = "effect footprint is within the declared/forbidden set"
+        obligations.append(
+            Obligation(
+                kind=ObligationKind.FORBIDDEN_EFFECT.value,
+                status=status,
+                subject=subject or node.name,
+                detail=detail,
+                validator="V3",
+                evidence=tuple(sorted(effects)) + tuple(f"calls:{name}" for name in sorted(unknown)),
+            )
+        )
+        if required:
+            unused = tuple(name for name in required if name not in footprint.used_params)
+            obligations.append(
+                Obligation(
+                    kind="spec_param_unused",
+                    status=Verdict.REFUTED if unused else Verdict.PROVED,
+                    subject=subject or node.name,
+                    detail=(
+                        "spec-required parameters have no observable data dependence: " + ", ".join(unused)
+                        if unused
+                        else "all spec-required parameters influence reachable code"
+                    ),
+                    validator="V3",
+                    evidence=unused,
+                )
+            )
+        if before is not None:
+            new_effects = effects - set(before.effects)
+            if new_effects and not bad and not outside:
+                obligations.append(
+                    Obligation(
+                        kind="v3_footprint_delta",
+                        status=Verdict.UNKNOWN,
+                        subject=subject or node.name,
+                        detail=f"new effects introduced by patch: {sorted(new_effects)}",
+                        validator="V3",
+                    )
+                )
+        elapsed = (time.perf_counter() - started) * 1000.0
+        return FootprintResult(
+            footprint=footprint,
+            before=before,
+            obligations=tuple(obligations),
+            elapsed_ms=elapsed,
+            metadata={
+                "subject": subject or node.name,
+                "allowed_effects": None if allowed is None else sorted(allowed),
+                "forbidden_effects": sorted(forbidden),
+                "required_params": list(required),
+            },
+        )
+
+    def __call__(self, *args: Any, **kwargs: Any) -> FootprintResult:
+        return self.check(*args, **kwargs)
+
+
+def analyze_footprint(
+    function: FunctionSlice | ast.FunctionDef | ast.AsyncFunctionDef | str,
+    *,
+    source: str | None = None,
+    module_source: str | None = None,
+    spec: SpecContract | None = None,
+    required_params: Iterable[str] = (),
+    before: Footprint | None = None,
+    assume_pure: Iterable[str] = (),
+    subject: str = "",
+) -> FootprintResult:
+    return FootprintAnalyzer(assume_pure=assume_pure).check(
+        function,
+        source=source,
+        module_source=module_source,
+        spec=spec,
+        required_params=required_params,
+        before=before,
+        subject=subject,
+    )
+
+
+def footprint_of(
+    function: FunctionSlice | ast.FunctionDef | ast.AsyncFunctionDef | str,
+    *,
+    source: str | None = None,
+    module_source: str | None = None,
+    assume_pure: Iterable[str] = (),
+) -> Footprint:
+    return FootprintAnalyzer(assume_pure=assume_pure).footprint(
+        function, source=source, module_source=module_source
+    )
