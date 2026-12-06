@@ -29,11 +29,11 @@ from .delta_ir import FunctionSlice
 from .witness_v4 import (
     ExecutionOutcome,
     InputSpace,
-    _Subprocess,
     _is_instance_method,
     _kind_for_exception,
     _parameter_layout,
     _source_digest,
+    _Subprocess,
     _with_preamble,
     build_input_space,
 )
@@ -373,7 +373,7 @@ def _open_default_sink() -> tuple[Any | None, str, str]:
     """Try the real ColdSink; degrade to an in-memory append-only sink."""
 
     try:
-        from early_agi.core.cold_sink import ColdSink  # noqa: PLC0415
+        from early_agi.core.cold_sink import ColdSink
     except Exception as exc:  # optional heavy dependency / package import issue
         return _MemorySink(), "memory", f"ColdSink unavailable: {exc}"
     try:
@@ -445,9 +445,7 @@ class BehavioralVerifier:
         if product <= 64:
             combinations: list[dict[str, Any]] = [{}]
             for name, support in zip(space.names, space.supports, strict=False):
-                combinations = [
-                    {**row, name: value} for row in combinations for value in support
-                ]
+                combinations = [{**row, name: value} for row in combinations for value in support]
             rows.extend(combinations)
         rng = random.Random(self.seed ^ 0x5A5A)
         while len(rows) < len(probes) + self.samples:
@@ -508,13 +506,9 @@ class BehavioralVerifier:
         programs = {"candidate": module or candidate}
         if baseline.strip():
             programs["baseline"] = _with_preamble(baseline, module)
-        request_cases = [
-            {"program": "candidate", "function": function_name, **case} for case in cases
-        ]
+        request_cases = [{"program": "candidate", "function": function_name, **case} for case in cases]
         if "baseline" in programs:
-            request_cases.extend(
-                {"program": "baseline", "function": function_name, **case} for case in cases
-            )
+            request_cases.extend({"program": "baseline", "function": function_name, **case} for case in cases)
         outcomes, timed_out, error = self._runner.run(programs, function_name, request_cases)
         by_program: dict[str, list[ExecutionOutcome]] = {"candidate": [], "baseline": []}
         for outcome in outcomes:
@@ -613,7 +607,7 @@ class BehavioralVerifier:
     ) -> tuple[MutationRecord, ...]:
         if self.max_mutants <= 0:
             return ()
-        node, candidate, baseline, module, function_name = _resolve(
+        node, candidate, _baseline, module, function_name = _resolve(
             function, source=source, module_source=module_source, before_source=before_source
         )
         if diff is None:
@@ -625,7 +619,7 @@ class BehavioralVerifier:
             )
         if not diff.cases:
             return ()
-        positional_names, keyword_names = _parameter_layout(node)
+        _positional_names, _keyword_names = _parameter_layout(node)
         cases = [
             {
                 "args": list(case.args),
@@ -652,9 +646,7 @@ class BehavioralVerifier:
                 continue
             if _find_function(tree, function_name) is None:
                 continue
-            request_cases = [
-                {"program": "mutant", "function": function_name, **case} for case in cases
-            ]
+            request_cases = [{"program": "mutant", "function": function_name, **case} for case in cases]
             outcomes, _timed, error = self._runner.run(
                 {"mutant": mutant_source}, function_name, request_cases
             )
@@ -788,9 +780,8 @@ class BehavioralVerifier:
         else:
             mutation_status = Verdict.UNKNOWN
             survivors = [item.name for item in mutations if not item.killed]
-            mutation_detail = (
-                f"corpus killed {killed}/{len(mutations)} mutants; survivors: "
-                + ", ".join(survivors[:8])
+            mutation_detail = f"corpus killed {killed}/{len(mutations)} mutants; survivors: " + ", ".join(
+                survivors[:8]
             )
         obligations_out.append(
             Obligation(
@@ -847,7 +838,11 @@ def _resolve(
         )
         if node is None:
             node = next(
-                (item for item in ast.walk(tree) if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))),
+                (
+                    item
+                    for item in ast.walk(tree)
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ),
                 None,
             )
         if node is None:

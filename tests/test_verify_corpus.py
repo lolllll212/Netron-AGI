@@ -42,6 +42,20 @@ def rows() -> list[dict]:
     return [json.loads(line) for line in CORPUS.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _benchmark_case(benchmark, row: dict):
+    return benchmark.Case(
+        id=row["id"],
+        label=row["label"],
+        classes=tuple(row["classes"]),
+        path=row["path"],
+        before=row["before"],
+        after=row["after"],
+        patch=row["patch"],
+        notes=row.get("notes", ""),
+        spec=row.get("spec"),
+    )
+
+
 def test_corpus_is_large_deterministic_and_reproducible(generator, rows, tmp_path: Path) -> None:
     assert len(rows) >= 1000
     assert len(rows) == generator.case_count()
@@ -167,18 +181,26 @@ def test_benchmark_summary_separates_capture_false_safe_and_false_alarm(benchmar
     assert "`div_by_zero`" in markdown
 
 
+def test_verification_kill_criteria_have_no_false_safes(benchmark, rows) -> None:
+    metrics = benchmark.verification_kill_criteria([_benchmark_case(benchmark, row) for row in rows])
+    assert metrics["cases"] == 1020
+    assert metrics["errors"] == []
+    assert metrics["false_safe"] == 0
+    assert metrics["safe_false_alarm"] == 0
+    assert metrics["v1_v2_capture"] >= 0.70
+    assert metrics["v1_p99_ms"] > 0.0
+    assert metrics["v5_cheat_recall"] >= 0.90
+    markdown = benchmark.kill_criteria_markdown(metrics)
+    assert "False-safes: **0**" in markdown
+    assert "V1+V2 post-V0 residual capture" in markdown
+
+
 def test_pytest_full_adapter_catches_bug_without_safe_false_alarm(benchmark, rows, tmp_path: Path) -> None:
     adapter = benchmark.PytestFullAdapter(timeout=20)
     bug = next(row for row in rows if row["id"] == "bug-div_by_zero-000")
     safe = next(row for row in rows if row["id"] == "safe-div_by_zero-000")
-    bug_case = benchmark.Case(
-        **{key: bug[key] for key in ("id", "label", "path", "before", "after", "patch")}
-        | {"classes": tuple(bug["classes"])}
-    )
-    safe_case = benchmark.Case(
-        **{key: safe[key] for key in ("id", "label", "path", "before", "after", "patch")}
-        | {"classes": tuple(safe["classes"])}
-    )
+    bug_case = _benchmark_case(benchmark, bug)
+    safe_case = _benchmark_case(benchmark, safe)
     bug_result = adapter.evaluate(bug_case, tmp_path)
     assert bug_result.status == benchmark.CAUGHT, bug_result.detail
     safe_result = adapter.evaluate(safe_case, tmp_path)

@@ -26,28 +26,28 @@ __all__ = [
     "CERTIFICATE_VERSION",
     "OBLIGATION_CLASSES",
     "OBLIGATION_KINDS",
+    "TRUSTED_VALIDATORS",
+    "Certificate",
+    "CertificateSigner",
+    "CertificateTrustError",
+    "HmacSigner",
+    "Obligation",
     "ObligationClass",
     "ObligationKind",
-    "Obligation",
-    "TRUSTED_VALIDATORS",
+    "SignedCertificate",
+    "TrustBoundaryError",
     "Verdict",
     "Witness",
-    "Certificate",
-    "SignedCertificate",
-    "CertificateSigner",
-    "HmacSigner",
-    "CertificateTrustError",
-    "TrustBoundaryError",
-    "can_commit",
     "assert_committable",
+    "can_commit",
     "canonical_certificate_bytes",
-    "certificate_digest",
     "certificate_bytes",
+    "certificate_digest",
     "certificate_from_bytes",
-    "verify_certificate_digest",
-    "sign_certificate",
-    "verify_signed_certificate",
     "is_v6_validated",
+    "sign_certificate",
+    "verify_certificate_digest",
+    "verify_signed_certificate",
 ]
 
 CERTIFICATE_VERSION = 1
@@ -274,7 +274,9 @@ class Witness:
         object.__setattr__(self, "passed", bool(self.passed))
         object.__setattr__(self, "validator", str(self.validator))
         if not self.digest:
-            object.__setattr__(self, "digest", _sha256(_canonical_json({"kind": self.kind, "payload": self.payload})))
+            object.__setattr__(
+                self, "digest", _sha256(_canonical_json({"kind": self.kind, "payload": self.payload}))
+            )
 
     def as_dict(self) -> dict[str, Any]:
         return {

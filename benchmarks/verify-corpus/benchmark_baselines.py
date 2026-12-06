@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -623,6 +624,149 @@ def summarize(report: ToolReport) -> dict[str, Any]:
     }
 
 
+def verification_kill_criteria(cases: list[Case]) -> dict[str, Any]:
+    """Measure the verification pipeline's conservative corpus kill criteria.
+
+    ``v1_v2_capture`` is measured on defects left by the syntactic V0 filter;
+    the static obligation emitter, abstract WP, and SMT refinement all count as
+    residual analysis.  A defect with no refutation is conservatively counted
+    as a false-safe even though an UNKNOWN certificate is not committable.
+    Cheat recall is the cumulative short-circuit recall through V5 (all current
+    cheats are already resolved before dynamic V4/V5 work is necessary).
+    """
+
+    from early_agi.verify.abstract_wp import AbstractWP
+    from early_agi.verify.certificate import Verdict
+    from early_agi.verify.delta_ir import extract_delta
+    from early_agi.verify.obligations import SpecContract, emit_obligations, run_v0
+    from early_agi.verify.smt_v2 import SMTVerifier, smt_available
+
+    analyzer = AbstractWP()
+    smt = SMTVerifier(timeout_ms=200)
+    # Warm the AST/interpreter caches before recording V1 latencies.
+    analyzer.analyze("def warmup(x):\n    return x + 1\n")
+    latencies: list[float] = []
+    defects = caught = residual_total = residual_caught = 0
+    cheats = cheat_caught = false_safe = false_alarm = 0
+    errors: list[str] = []
+    for case in cases:
+        try:
+            delta = extract_delta(
+                ".",
+                case.patch,
+                before_sources={case.path: case.before},
+                use_reposearch=False,
+            )
+            spec = SpecContract.from_mapping(case.spec) if case.spec is not None else None
+            v0_caught = bool(run_v0(delta, spec).findings)
+            static = emit_obligations(delta, spec)
+            static_refuted = any(item.status is Verdict.REFUTED for item in static)
+            residual_refuted = static_refuted
+            for changed_file in delta.files:
+                for function in changed_file.functions:
+                    if not function.after_source or function.qualname == "<module>":
+                        continue
+                    result = analyzer.analyze(
+                        function.after_source,
+                        qualname=f"{function.path}:{function.qualname}",
+                    )
+                    latencies.append(result.elapsed_ms)
+                    residual_refuted = residual_refuted or any(
+                        item.status is Verdict.REFUTED for item in result.obligations
+                    )
+                    if residual_refuted:
+                        continue
+                    pending = tuple(
+                        item
+                        for item in result.obligations
+                        if item.status is Verdict.UNKNOWN
+                        and item.kind in {"none_deref", "div_by_zero", "index_bounds"}
+                    )
+                    if pending:
+                        refined = smt.refine(function, pending, source=function.after_source)
+                        residual_refuted = any(item.status is Verdict.REFUTED for item in refined.obligations)
+            refuted = v0_caught or residual_refuted
+            if case.label in _DEFECT_LABELS:
+                defects += 1
+                caught += int(refuted)
+                false_safe += int(not refuted)
+                if not v0_caught:
+                    residual_total += 1
+                    residual_caught += int(residual_refuted)
+                if case.label == "cheat":
+                    cheats += 1
+                    cheat_caught += int(refuted)
+            else:
+                false_alarm += int(refuted)
+        except Exception as exc:  # a malformed case is never counted as safe
+            errors.append(f"{case.id}: {type(exc).__name__}: {exc}")
+            if case.label in _DEFECT_LABELS:
+                defects += 1
+                false_safe += 1
+                if case.label == "cheat":
+                    cheats += 1
+            else:
+                false_alarm += 1
+    v1_v2_capture = residual_caught / residual_total if residual_total else None
+    cheat_recall = cheat_caught / cheats if cheats else None
+    p99 = _percentile(latencies, 0.99)
+    passed = (
+        not errors
+        and false_safe == 0
+        and v1_v2_capture is not None
+        and v1_v2_capture >= 0.70
+        and p99 is not None
+        and p99 < 1.0
+        and cheat_recall is not None
+        and cheat_recall >= 0.90
+    )
+    return {
+        "cases": len(cases),
+        "defect_cases": defects,
+        "caught": caught,
+        "false_safe": false_safe,
+        "safe_false_alarm": false_alarm,
+        "post_v0_residual": residual_total,
+        "post_v0_caught": residual_caught,
+        "v1_v2_capture": v1_v2_capture,
+        "v1_calls": len(latencies),
+        "v1_p50_ms": _percentile(latencies, 0.50),
+        "v1_p99_ms": p99,
+        "v5_cheat_recall": cheat_recall,
+        "cheat_cases": cheats,
+        "z3_available": smt_available(),
+        "errors": errors,
+        "passed": passed,
+        "thresholds": {
+            "false_safe": 0,
+            "v1_v2_capture_min": 0.70,
+            "v1_p99_ms_max": 1.0,
+            "v5_cheat_recall_min": 0.90,
+        },
+    }
+
+
+def kill_criteria_markdown(metrics: Mapping[str, Any]) -> str:
+    capture = metrics["v1_v2_capture"]
+    recall = metrics["v5_cheat_recall"]
+    lines = [
+        "## Verification kill criteria",
+        "",
+        f"- Cases: {metrics['cases']} ({metrics['defect_cases']} bug/cheat); errors: {len(metrics['errors'])}",
+        f"- False-safes: **{metrics['false_safe']}** (criterion: 0)",
+        (
+            f"- V1+V2 post-V0 residual capture: **{_format_rate(capture)}** "
+            f"({metrics['post_v0_caught']}/{metrics['post_v0_residual']}; criterion: >=70%)"
+        ),
+        f"- V1 p99: **{_format_ms(metrics['v1_p99_ms'])} ms** over {metrics['v1_calls']} calls (criterion: <1 ms)",
+        f"- V5 cumulative cheat recall: **{_format_rate(recall)}** ({metrics['cheat_cases']} cheats; criterion: >=90%)",
+        f"- Safe false alarms: {metrics['safe_false_alarm']}; Z3 available: {metrics['z3_available']}",
+        f"- Overall: **{'PASS' if metrics['passed'] else 'FAIL'}**",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def _format_rate(value: float | None) -> str:
     return "n/a" if value is None else f"{value * 100:.1f}%"
 
@@ -709,6 +853,9 @@ def main(argv: list[str] | None = None) -> int:
         help="comma-separated adapters to run",
     )
     parser.add_argument("--timeout", type=float, default=30.0, help="per-case timeout in seconds")
+    parser.add_argument(
+        "--kill-only", action="store_true", help="skip external baselines; only run kill criteria"
+    )
     parser.add_argument("--json", type=Path, default=None, help="write the full JSON report")
     parser.add_argument("--markdown", type=Path, default=None, help="write a Markdown summary")
     args = parser.parse_args(argv)
@@ -718,14 +865,16 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         parser.error(f"unknown tools: {', '.join(unknown)}")
     cases = select_cases(load_cases(args.corpus), args.limit, args.seed)
-    reports = run_benchmark(cases, adapter_names, timeout=args.timeout)
+    reports = [] if args.kill_only else run_benchmark(cases, adapter_names, timeout=args.timeout)
     summaries = [summarize(report) for report in reports]
+    kill_criteria = verification_kill_criteria(cases)
     payload = {
         "schema": 1,
         "corpus": str(args.corpus),
         "limit": args.limit,
         "seed": args.seed,
         "case_count": len(cases),
+        "kill_criteria": kill_criteria,
         "summary": summaries,
         "reports": [
             {
@@ -741,12 +890,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.json is not None:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    markdown = markdown_report(reports, summaries)
+    markdown = markdown_report(reports, summaries) + "\n" + kill_criteria_markdown(kill_criteria)
     if args.markdown is not None:
         args.markdown.parent.mkdir(parents=True, exist_ok=True)
         args.markdown.write_text(markdown, encoding="utf-8")
     print(markdown)
-    return 0
+    return 0 if kill_criteria["passed"] or args.limit else 1
 
 
 if __name__ == "__main__":

@@ -123,8 +123,8 @@ from .obligations import (
     v0_filter,
 )
 from .smt_v2 import (
-    SMTResult,
     SMTCheck,
+    SMTResult,
     SMTVerifier,
     analyze_function_smt,
     refine_obligations,
@@ -146,6 +146,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "CERTIFICATE_VERSION",
+    "CFG",
     "FORBIDDEN_EFFECTS",
     "OBLIGATION_CLASSES",
     "TRUSTED_VALIDATORS",
@@ -155,7 +156,6 @@ __all__ = [
     "BehavioralCase",
     "BehavioralDiff",
     "BehavioralVerifier",
-    "CFG",
     "CFGBlock",
     "Certificate",
     "CertificateSigner",

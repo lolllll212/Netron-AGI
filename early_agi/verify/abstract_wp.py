@@ -310,7 +310,9 @@ class AbstractValue:
     sequence_length: int | None = None
 
     @classmethod
-    def top(cls, kind: str = "unknown", *, nullable: bool = False, taint: Iterable[str] = ()) -> AbstractValue:
+    def top(
+        cls, kind: str = "unknown", *, nullable: bool = False, taint: Iterable[str] = ()
+    ) -> AbstractValue:
         return cls(
             interval=Interval.top("int" if kind == "int" else "float"),
             nullness=Nullness.BOTH if nullable else Nullness.NONNULL,
@@ -321,7 +323,9 @@ class AbstractValue:
     @classmethod
     def constant(cls, value: Any, *, taint: Iterable[str] = ()) -> AbstractValue:
         if value is None:
-            return cls(interval=Interval.empty("float"), nullness=Nullness.NULL, kind="none", taint=frozenset(taint))
+            return cls(
+                interval=Interval.empty("float"), nullness=Nullness.NULL, kind="none", taint=frozenset(taint)
+            )
         if isinstance(value, bool):
             return cls(interval=Interval.constant(value), kind="bool", taint=frozenset(taint))
         if isinstance(value, int):
@@ -427,7 +431,11 @@ class AbstractValue:
 
     def as_dict(self) -> dict[str, Any]:
         return {
-            "interval": {"lo": self.interval.lower, "hi": self.interval.upper, "bottom": self.interval.bottom},
+            "interval": {
+                "lo": self.interval.lower,
+                "hi": self.interval.upper,
+                "bottom": self.interval.bottom,
+            },
             "nullness": int(self.nullness),
             "kind": self.kind,
             "effects": sorted(self.effects),
@@ -463,7 +471,9 @@ class AbstractState:
         )
 
     def with_path(self, condition: str) -> AbstractState:
-        return AbstractState(bindings=self.bindings, effects=self.effects, taint=self.taint, path=(*self.path, condition))
+        return AbstractState(
+            bindings=self.bindings, effects=self.effects, taint=self.taint, path=(*self.path, condition)
+        )
 
     def join(self, other: AbstractState) -> AbstractState:
         names = set(self.bindings) | set(other.bindings)
@@ -569,7 +579,9 @@ class _Interpreter:
                 nullable = True
             taint = {argument.arg} if argument.arg in self.taint_sources else set()
             bindings[argument.arg] = AbstractValue.top(kind, nullable=nullable, taint=taint)
-        for argument, default in zip(self.function.args.kwonlyargs, self.function.args.kw_defaults, strict=False):
+        for argument, default in zip(
+            self.function.args.kwonlyargs, self.function.args.kw_defaults, strict=False
+        ):
             kind, nullable = _annotation_kind(argument.annotation)
             if isinstance(default, ast.Constant) and default.value is None:
                 nullable = True
@@ -610,7 +622,9 @@ class _Interpreter:
             right = self.eval_expr(node.right, state)
             if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
                 if right.interval.contains_zero:
-                    status = Verdict.REFUTED if right.interval.lo == right.interval.hi == 0 else Verdict.UNKNOWN
+                    status = (
+                        Verdict.REFUTED if right.interval.lo == right.interval.hi == 0 else Verdict.UNKNOWN
+                    )
                     self.issue(
                         ObligationKind.DIV_BY_ZERO.value,
                         status,
@@ -637,7 +651,11 @@ class _Interpreter:
             return AbstractValue(
                 interval=result_interval,
                 nullness=Nullness.NONNULL,
-                kind="float" if isinstance(node.op, ast.Div) else left.kind if left.kind == right.kind else "float",
+                kind="float"
+                if isinstance(node.op, ast.Div)
+                else left.kind
+                if left.kind == right.kind
+                else "float",
                 effects=left.effects | right.effects,
                 taint=left.taint | right.taint,
             )
@@ -652,7 +670,9 @@ class _Interpreter:
                     taint=value.taint,
                 )
             if isinstance(node.op, ast.Not):
-                return AbstractValue(interval=Interval.of(0, 1, "int"), kind="bool", effects=value.effects, taint=value.taint)
+                return AbstractValue(
+                    interval=Interval.of(0, 1, "int"), kind="bool", effects=value.effects, taint=value.taint
+                )
             return value
         if isinstance(node, ast.BoolOp):
             values = [self.eval_expr(item, state) for item in node.values]
@@ -812,15 +832,18 @@ class _Interpreter:
                 if isinstance(constant, (int, float)):
                     if isinstance(test.ops[0], (ast.NotEq, ast.Gt, ast.GtE)):
                         if truth:
-                            interval = value.interval.intersect(Interval.of(constant, math.inf, value.interval.kind))
+                            interval = value.interval.intersect(
+                                Interval.of(constant, math.inf, value.interval.kind)
+                            )
                             return state.set(name, _with_interval(value, interval))
                     elif isinstance(test.ops[0], (ast.Eq, ast.Lt, ast.LtE)):
                         if truth:
-                            interval = value.interval.intersect(Interval.of(-math.inf, constant, value.interval.kind))
+                            interval = value.interval.intersect(
+                                Interval.of(-math.inf, constant, value.interval.kind)
+                            )
                             return state.set(name, _with_interval(value, interval))
-                    elif isinstance(test.ops[0], ast.Eq) and constant != 0:
-                        if truth:
-                            return state.set(name, value.nonnull())
+                    elif isinstance(test.ops[0], ast.Eq) and constant != 0 and truth:
+                        return state.set(name, value.nonnull())
             if isinstance(comparator, ast.Constant) and comparator.value is None:
                 pass
         if isinstance(test, ast.Name):
@@ -864,16 +887,15 @@ class _Interpreter:
                             f"subscript assignment on nullable {_expr_text(target.value)}",
                             [*state.path, f"{_expr_text(target.value)} is not None"],
                         )
-                    if base.length is not None:
-                        if index.interval.lo < 0 or index.interval.hi >= base.length:
-                            self.issue(
-                                ObligationKind.INDEX_BOUNDS.value,
-                                Verdict.REFUTED
-                                if index.interval.lo == index.interval.hi
-                                else Verdict.UNKNOWN,
-                                f"index may be outside 0..{base.length - 1}",
-                                [*state.path, f"0 <= {_expr_text(target.slice)} < {base.length}"],
-                            )
+                    if base.length is not None and (
+                        index.interval.lo < 0 or index.interval.hi >= base.length
+                    ):
+                        self.issue(
+                            ObligationKind.INDEX_BOUNDS.value,
+                            Verdict.REFUTED if index.interval.lo == index.interval.hi else Verdict.UNKNOWN,
+                            f"index may be outside 0..{base.length - 1}",
+                            [*state.path, f"0 <= {_expr_text(target.slice)} < {base.length}"],
+                        )
                     state = state.set("__effects__", state.get("__effects__").with_effects({"state.write"}))
         elif isinstance(statement, ast.AugAssign):
             target_state = self.exec_statement(
@@ -894,7 +916,9 @@ class _Interpreter:
         elif isinstance(statement, ast.If):
             self.eval_expr(statement.test, state)
             then_state = self.refine(state, statement.test, True).with_path(_expr_text(statement.test))
-            else_state = self.refine(state, statement.test, False).with_path(f"not ({_expr_text(statement.test)})")
+            else_state = self.refine(state, statement.test, False).with_path(
+                f"not ({_expr_text(statement.test)})"
+            )
             then_out = self.exec_statements(statement.body, then_state)
             else_out = self.exec_statements(statement.orelse, else_state)
             if _terminates(statement.body) and not _terminates(statement.orelse):
@@ -905,7 +929,7 @@ class _Interpreter:
                 state = then_out.join(else_out)
         elif isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
             self.loops_seen = True
-            if isinstance(statement, ast.For) or isinstance(statement, ast.AsyncFor):
+            if isinstance(statement, (ast.For, ast.AsyncFor)):
                 iterable = self.eval_expr(statement.iter, state)
                 if isinstance(statement.target, ast.Name):
                     element = iterable.elements[0] if iterable.elements else AbstractValue.top("unknown")
@@ -929,7 +953,9 @@ class _Interpreter:
             for handler in statement.handlers:
                 if handler.type:
                     self.eval_expr(handler.type, state)
-                handler_state = state.with_path(f"except {ast.unparse(handler.type) if handler.type else '*'}")
+                handler_state = state.with_path(
+                    f"except {ast.unparse(handler.type) if handler.type else '*'}"
+                )
                 if handler.name:
                     handler_state = handler_state.set(handler.name, AbstractValue.top("exception"))
                 handler_states.append(self.exec_statements(handler.body, handler_state))
@@ -947,14 +973,14 @@ class _Interpreter:
             for case in statement.cases:
                 if case.guard:
                     self.eval_expr(case.guard, state)
-                states.append(self.exec_statements(case.body, state.with_path(f"case {_expr_text(case.pattern)}")))
+                states.append(
+                    self.exec_statements(case.body, state.with_path(f"case {_expr_text(case.pattern)}"))
+                )
             if states:
                 state = states[0]
                 for item in states[1:]:
                     state = state.join(item)
-        elif isinstance(statement, (ast.Break, ast.Continue, ast.Pass)):
-            pass
-        elif isinstance(statement, (ast.Global, ast.Nonlocal)):
+        elif isinstance(statement, (ast.Break, ast.Continue, ast.Pass, ast.Global, ast.Nonlocal)):
             pass
         else:
             for child in ast.iter_child_nodes(statement):

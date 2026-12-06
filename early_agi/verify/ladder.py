@@ -20,7 +20,7 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
@@ -35,10 +35,10 @@ from .certificate import (
     Witness,
     can_commit,
 )
-from .delta_ir import DeltaIR, FunctionSlice, extract_delta
+from .delta_ir import DeltaIR, extract_delta
 from .footprint_v3 import Footprint, FootprintAnalyzer, FootprintResult
 from .obligations import FORBIDDEN_EFFECTS, SpecContract, emit_obligations, run_v0
-from .smt_v2 import SMTVerifier, SMTResult
+from .smt_v2 import SMTResult, SMTVerifier
 from .witness_v4 import V4Result, WitnessVerifier
 
 __all__ = [
@@ -298,10 +298,7 @@ class _ObligationTable:
         )
 
     def all(self) -> tuple[Obligation, ...]:
-        return tuple(
-            obligation
-            for _key, (obligation, _terminal) in sorted(self._items.items())
-        )
+        return tuple(obligation for _key, (obligation, _terminal) in sorted(self._items.items()))
 
     @property
     def refuted(self) -> bool:
@@ -359,14 +356,14 @@ def _run_pytest(
 
     if use_worker_pool:
         try:
-            from early_agi.operators.dark_state import run_pytest  # noqa: PLC0415
+            from early_agi.operators.dark_state import run_pytest
 
             return dict(run_pytest(root, targets, timeout=timeout, use_worker_pool=True))
         except Exception:
             pass
     command = [
         sys.executable,
-        *( ["-P"] if sys.version_info >= (3, 11) else []),
+        *(["-P"] if sys.version_info >= (3, 11) else []),
         "-m",
         "pytest",
         "-q",
@@ -506,7 +503,9 @@ class VerificationLadder:
 
         # ---- V1 -------------------------------------------------------
         stage_start = time.perf_counter()
-        schedule = _capture_schedule(self.config.schedule_hook, "V1", {"delta_digest": _digest(delta.as_dict())})
+        schedule = _capture_schedule(
+            self.config.schedule_hook, "V1", {"delta_digest": _digest(delta.as_dict())}
+        )
         v1_results: list[WPResult] = []
         v1_obligations: list[Obligation] = []
         if self.config.run_v1:
@@ -521,7 +520,6 @@ class VerificationLadder:
                     try:
                         result = analyzer.analyze(
                             function.after_source,
-                            module_source=changed_file.after_source,
                             qualname=f"{function.path}:{function.qualname}",
                         )
                     except Exception:
@@ -550,7 +548,9 @@ class VerificationLadder:
 
         # ---- V2 -------------------------------------------------------
         stage_start = time.perf_counter()
-        schedule = _capture_schedule(self.config.schedule_hook, "V2", {"budget_ms": self.config.v2_timeout_ms})
+        schedule = _capture_schedule(
+            self.config.schedule_hook, "V2", {"budget_ms": self.config.v2_timeout_ms}
+        )
         v2_obligations: list[Obligation] = []
         v2_result: SMTResult | None = None
         if self.config.run_v2:
@@ -638,9 +638,7 @@ class VerificationLadder:
                         continue
                     v3_results.append(result)
                     for obligation in result.obligations:
-                        v3_obligations.append(
-                            obligation.with_status(obligation.status, validator="V3")
-                        )
+                        v3_obligations.append(obligation.with_status(obligation.status, validator="V3"))
             table.extend(v3_obligations, terminal=False)
         stages.append(
             StageResult(
@@ -659,7 +657,9 @@ class VerificationLadder:
 
         # ---- V4 -------------------------------------------------------
         stage_start = time.perf_counter()
-        schedule = _capture_schedule(self.config.schedule_hook, "V4", {"iterations": self.config.v4_iterations})
+        schedule = _capture_schedule(
+            self.config.schedule_hook, "V4", {"iterations": self.config.v4_iterations}
+        )
         v4_obligations: list[Obligation] = []
         v4_results: list[V4Result] = []
         if self.config.run_v4:
@@ -670,7 +670,11 @@ class VerificationLadder:
             )
             for changed_file in delta.files:
                 for function in changed_file.functions:
-                    if not function.after_source or not function.before_source or function.qualname == "<module>":
+                    if (
+                        not function.after_source
+                        or not function.before_source
+                        or function.qualname == "<module>"
+                    ):
                         continue
                     subject = f"{function.path}:{function.qualname}"
                     pending = tuple(
@@ -727,7 +731,11 @@ class VerificationLadder:
             )
             for changed_file in delta.files:
                 for function in changed_file.functions:
-                    if not function.after_source or not function.before_source or function.qualname == "<module>":
+                    if (
+                        not function.after_source
+                        or not function.before_source
+                        or function.qualname == "<module>"
+                    ):
                         continue
                     subject = f"{function.path}:{function.qualname}"
                     pending = tuple(item for item in table.for_subject(subject) if item.unknown)
@@ -751,18 +759,12 @@ class VerificationLadder:
                 status=_stage_status(v5_obligations) if self.config.run_v5 else Verdict.UNKNOWN,
                 obligations=tuple(v5_obligations),
                 elapsed_ms=(time.perf_counter() - stage_start) * 1000.0,
-                detail=(
-                    "behavioral diff + mutation sensitivity"
-                    if self.config.run_v5
-                    else "disabled"
-                ),
+                detail=("behavioral diff + mutation sensitivity" if self.config.run_v5 else "disabled"),
                 schedule=schedule,
                 metadata={
                     "functions": len(v5_results),
                     "sensitivity": (
-                        sum(item.sensitivity for item in v5_results) / len(v5_results)
-                        if v5_results
-                        else 0.0
+                        sum(item.sensitivity for item in v5_results) / len(v5_results) if v5_results else 0.0
                     ),
                 },
             )
@@ -773,7 +775,9 @@ class VerificationLadder:
 
         # ---- V6 -------------------------------------------------------
         stage_start = time.perf_counter()
-        schedule = _capture_schedule(self.config.schedule_hook, "V6", {"targets": list(self.config.pytest_targets)})
+        schedule = _capture_schedule(
+            self.config.schedule_hook, "V6", {"targets": list(self.config.pytest_targets)}
+        )
         v6_passed = False
         v6_obligation: Obligation | None = None
         v6_metadata: dict[str, Any] = {}
@@ -830,11 +834,7 @@ class VerificationLadder:
         stages.append(
             StageResult(
                 stage="V6",
-                status=(
-                    v6_obligation.status
-                    if v6_obligation is not None
-                    else Verdict.UNKNOWN
-                ),
+                status=(v6_obligation.status if v6_obligation is not None else Verdict.UNKNOWN),
                 obligations=(v6_obligation,) if v6_obligation else (),
                 elapsed_ms=(time.perf_counter() - stage_start) * 1000.0,
                 detail=(

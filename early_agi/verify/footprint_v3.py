@@ -359,7 +359,9 @@ class _Builder:
                         if root:
                             derived.add(root)
                         derived.update(self.derived.get(child.id, ()))
-                canonical = self._canonical(_dotted(value)) if isinstance(value, (ast.Name, ast.Attribute)) else ""
+                canonical = (
+                    self._canonical(_dotted(value)) if isinstance(value, (ast.Name, ast.Attribute)) else ""
+                )
             else:
                 canonical = ""
             if canonical and canonical != name:
@@ -618,7 +620,7 @@ class FootprintAnalyzer:
         source: str | None = None,
         module_source: str | None = None,
     ) -> Footprint:
-        node, function_source, module_text = _resolve(function, source, module_source)
+        node, _function_source, module_text = _resolve(function, source, module_source)
         tree = ast.parse(module_text)
         module_functions = _module_functions(tree)
         builder = _Builder(

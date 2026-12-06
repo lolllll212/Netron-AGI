@@ -15,6 +15,7 @@ the result sound (UNKNOWN rather than a false proof).
 from __future__ import annotations
 
 import ast
+import contextlib
 import math
 import threading
 import time
@@ -189,8 +190,10 @@ def _block_terminates(statements: Sequence[ast.stmt]) -> bool:
     for statement in statements:
         if isinstance(statement, (ast.Return, ast.Raise)):
             return True
-        if isinstance(statement, ast.If) and _block_terminates(statement.body) and _block_terminates(
-            statement.orelse
+        if (
+            isinstance(statement, ast.If)
+            and _block_terminates(statement.body)
+            and _block_terminates(statement.orelse)
         ):
             return True
     return False
@@ -292,12 +295,15 @@ class _Encoder:
                     return left / right
                 if isinstance(node.op, ast.Mod):
                     return left % right
-                if isinstance(node.op, ast.Pow):
-                    if isinstance(node.right, ast.Constant) and isinstance(node.right.value, int) and 0 <= node.right.value <= 8:
-                        result = left
-                        for _ in range(int(node.right.value) - 1):
-                            result = result * left
-                        return result if node.right.value else z3.IntVal(1)
+                if isinstance(node.op, ast.Pow) and (
+                    isinstance(node.right, ast.Constant)
+                    and isinstance(node.right.value, int)
+                    and 0 <= node.right.value <= 8
+                ):
+                    result = left
+                    for _ in range(int(node.right.value) - 1):
+                        result = result * left
+                    return result if node.right.value else z3.IntVal(1)
                 return None
             if isinstance(node, ast.Compare):
                 left = self.expression(node.left)
@@ -310,7 +316,11 @@ class _Encoder:
                     if right is None:
                         # ``x is None`` is encoded with the nullability atom.
                         if isinstance(comparator, ast.Constant) and comparator.value is None:
-                            atoms = [self.none_atom(item.id) for item in ast.walk(node.left) if isinstance(item, ast.Name)]
+                            atoms = [
+                                self.none_atom(item.id)
+                                for item in ast.walk(node.left)
+                                if isinstance(item, ast.Name)
+                            ]
                             if not atoms:
                                 return None
                             atom = atoms[0]
@@ -363,7 +373,9 @@ class _Encoder:
                     target = node.args[0]
                     if isinstance(target, ast.Name) and target.id in self.lengths:
                         return z3.IntVal(self.lengths[target.id])
-                    if isinstance(target, ast.Constant) and isinstance(target.value, (str, bytes, list, tuple)):
+                    if isinstance(target, ast.Constant) and isinstance(
+                        target.value, (str, bytes, list, tuple)
+                    ):
                         return z3.IntVal(len(target.value))
                     return None
                 if name in {"int", "abs"} and len(node.args) == 1:
@@ -449,7 +461,9 @@ class _Encoder:
                 name = target.id
                 if value is not None:
                     self.constants.pop(name, None)
-                    if isinstance(statement.value, ast.Constant) and not isinstance(statement.value.value, (str, bytes)):
+                    if isinstance(statement.value, ast.Constant) and not isinstance(
+                        statement.value.value, (str, bytes)
+                    ):
                         self.constants[name] = statement.value.value
                 else:
                     self.constants.pop(name, None)
@@ -464,7 +478,9 @@ class _Encoder:
                 if name in self.nullable:
                     atom = self.none_atom(name)
                     path.append(atom if self.none_states.get(name) else z3.Not(atom))
-                    path_text.append(f"{name} is None" if self.none_states.get(name) else f"{name} is not None")
+                    path_text.append(
+                        f"{name} is None" if self.none_states.get(name) else f"{name} is not None"
+                    )
             return
         if isinstance(statement, ast.AnnAssign):
             if statement.value is not None:
@@ -516,14 +532,10 @@ class _Encoder:
             else_lengths = dict(self.lengths)
             else_constants = dict(self.constants)
             self.lengths = {
-                key: value
-                for key, value in then_lengths.items()
-                if else_lengths.get(key) == value
+                key: value for key, value in then_lengths.items() if else_lengths.get(key) == value
             }
             self.constants = {
-                key: value
-                for key, value in then_constants.items()
-                if else_constants.get(key) == value
+                key: value for key, value in then_constants.items() if else_constants.get(key) == value
             }
             return
         if isinstance(statement, (ast.For, ast.AsyncFor, ast.While)):
@@ -663,7 +675,7 @@ class SMTVerifier:
         subject: str = "",
     ) -> SMTResult:
         started = time.perf_counter()
-        node, function_source = _resolve(function, source)
+        node, _function_source = _resolve(function, source)
         subject = subject or getattr(function, "qualname", "") or node.name
         pending = tuple(obligations)
         z3 = z3_module()
@@ -688,10 +700,8 @@ class SMTVerifier:
                 resolved[index] = (Verdict.UNKNOWN, "SMT timeout budget exhausted", "")
                 continue
             solver = z3.Solver()
-            try:
+            with contextlib.suppress(z3.Z3Exception):
                 solver.set(timeout=max(1, int(remaining)))
-            except z3.Z3Exception:
-                pass
             try:
                 solver.add(*path)
                 solver.add(condition)
@@ -810,7 +820,11 @@ def _resolve(
         node = lowered.get(function.name)
         if node is None:
             node = next(
-                (item for item in ast.walk(tree) if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))),
+                (
+                    item
+                    for item in ast.walk(tree)
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ),
                 None,
             )
         if node is None:

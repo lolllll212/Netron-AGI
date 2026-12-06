@@ -175,7 +175,12 @@ class SSAPhi:
     incoming: tuple[int, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "version": self.version, "line": self.line, "incoming": list(self.incoming)}
+        return {
+            "name": self.name,
+            "version": self.version,
+            "line": self.line,
+            "incoming": list(self.incoming),
+        }
 
 
 @dataclass(frozen=True)
@@ -379,8 +384,8 @@ def parse_unified_diff(patch: str | bytes) -> tuple[FilePatch, ...]:
                 path=path,
                 before_path=before_path,
                 after_path=after_path,
-                is_new=is_new or before_path is None and bool(hunks),
-                is_deleted=is_deleted or after_path is None and bool(hunks),
+                is_new=is_new or (before_path is None and bool(hunks)),
+                is_deleted=is_deleted or (after_path is None and bool(hunks)),
                 hunks=tuple(hunks),
             )
         )
@@ -509,7 +514,7 @@ def _line_bounds(node: ast.AST) -> tuple[int, int]:
 
 
 class _MutableBlock:
-    __slots__ = ("block_id", "kind", "start_line", "end_line", "statements", "successors", "predecessors")
+    __slots__ = ("block_id", "end_line", "kind", "predecessors", "start_line", "statements", "successors")
 
     def __init__(self, block_id: int, kind: str, start_line: int, end_line: int) -> None:
         self.block_id = block_id
@@ -576,7 +581,9 @@ class _CFGBuilder:
         after = self.new_block("after_loop")
         self.connect(current, header, "enter")
         self.blocks[header].statements.append(
-            f"while {ast.unparse(statement.test)}" if isinstance(statement, ast.While) else ast.unparse(statement.target)
+            f"while {ast.unparse(statement.test)}"
+            if isinstance(statement, ast.While)
+            else ast.unparse(statement.target)
         )
         body_entry = self.new_block("loop_body")
         self.connect(header, body_entry, "loop")
@@ -604,7 +611,9 @@ class _CFGBuilder:
             merge = self.new_block("merge", end, end)
             then_entry = self.new_block("branch", start, start)
             self.connect(test, then_entry, "true")
-            then_end = self.visit_seq(statement.body, then_entry, loop_after=loop_after, loop_header=loop_header)
+            then_end = self.visit_seq(
+                statement.body, then_entry, loop_after=loop_after, loop_header=loop_header
+            )
             self.connect(then_end, merge)
             else_entry = self.new_block("branch", start, start)
             self.connect(test, else_entry, "false")
@@ -625,18 +634,24 @@ class _CFGBuilder:
             for handler in statement.handlers:
                 handler_block = self.new_block("except", _line_bounds(handler)[0], _line_bounds(handler)[1])
                 self.connect(body, handler_block, "exception")
-                self.blocks[handler_block].statements.append(f"except {ast.unparse(handler.type) if handler.type else '*'}")
+                self.blocks[handler_block].statements.append(
+                    f"except {ast.unparse(handler.type) if handler.type else '*'}"
+                )
                 handler_end = self.visit_seq(
                     handler.body, handler_block, loop_after=loop_after, loop_header=loop_header
                 )
                 self.connect(handler_end, merge)
             else_end = self.visit_seq(statement.orelse, merge, loop_after=loop_after, loop_header=loop_header)
-            finally_end = self.visit_seq(statement.finalbody, else_end, loop_after=loop_after, loop_header=loop_header)
+            finally_end = self.visit_seq(
+                statement.finalbody, else_end, loop_after=loop_after, loop_header=loop_header
+            )
             return finally_end
-        if isinstance(statement, ast.With) or isinstance(statement, ast.AsyncWith):
+        if isinstance(statement, (ast.With, ast.AsyncWith)):
             block = self.new_block("with", start, start)
             self.connect(current, block)
-            self.blocks[block].statements.append(f"with {', '.join(ast.unparse(i.context_expr) for i in statement.items)}")
+            self.blocks[block].statements.append(
+                f"with {', '.join(ast.unparse(i.context_expr) for i in statement.items)}"
+            )
             return self.visit_seq(statement.body, block, loop_after=loop_after, loop_header=loop_header)
         if isinstance(statement, ast.Match):
             block = self.new_block("match", start, start)
@@ -644,9 +659,13 @@ class _CFGBuilder:
             self.blocks[block].statements.append(f"match {ast.unparse(statement.subject)}")
             merge = self.new_block("merge", end, end)
             for case in statement.cases:
-                case_block = self.new_block("case", _line_bounds(case.pattern)[0], _line_bounds(case.pattern)[1])
+                case_block = self.new_block(
+                    "case", _line_bounds(case.pattern)[0], _line_bounds(case.pattern)[1]
+                )
                 self.connect(block, case_block, "case")
-                case_end = self.visit_seq(case.body, case_block, loop_after=loop_after, loop_header=loop_header)
+                case_end = self.visit_seq(
+                    case.body, case_block, loop_after=loop_after, loop_header=loop_header
+                )
                 self.connect(case_end, merge)
             return merge
         if isinstance(statement, (ast.Return, ast.Raise)):
@@ -742,7 +761,9 @@ class _SSABuilder:
                 result.append(self._use(child.id, int(getattr(child, "lineno", line) or line), context))
         return tuple(result)
 
-    def _store(self, target: ast.AST, line: int, kind: str, text: str, used: tuple[tuple[str, int], ...]) -> None:
+    def _store(
+        self, target: ast.AST, line: int, kind: str, text: str, used: tuple[tuple[str, int], ...]
+    ) -> None:
         if isinstance(target, ast.Name):
             name = target.id
             version = self._next(name)
@@ -1164,7 +1185,9 @@ def extract_delta(
         disk_before = before_override.get(path)
         if disk_before is None:
             disk_before = _read_text(root_path / path) if (root_path / path).is_file() else ""
-        disk_after = after_override.get(path, _read_text(root_path / path) if (root_path / path).is_file() else "")
+        disk_after = after_override.get(
+            path, _read_text(root_path / path) if (root_path / path).is_file() else ""
+        )
         if file_patch is not None:
             before_source = before_override.get(path, disk_before)
             if file_patch.is_new and path not in before_override:
@@ -1203,7 +1226,9 @@ def extract_delta(
                     FunctionSlice(
                         **{
                             **function.__dict__,
-                            "metadata": _freeze({**dict(function.metadata), **({"reposearch": facts} if facts else {})}),
+                            "metadata": _freeze(
+                                {**dict(function.metadata), **({"reposearch": facts} if facts else {})}
+                            ),
                         }
                     )
                 )
@@ -1230,7 +1255,9 @@ def extract_delta(
         import hashlib
 
         metadata["patch_sha256"] = hashlib.sha256(
-            "\n".join(make_unified_diff(item.before_source, item.after_source, item.path) for item in changed_files).encode()
+            "\n".join(
+                make_unified_diff(item.before_source, item.after_source, item.path) for item in changed_files
+            ).encode()
         ).hexdigest()
     return DeltaIR(root=str(root_path), files=tuple(changed_files), metadata=_freeze(metadata))
 

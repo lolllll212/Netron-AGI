@@ -393,6 +393,8 @@ def test_ladder_commits_safe_patch_with_mocked_v6(monkeypatch: pytest.MonkeyPatc
         v5_mutations=1,
     )
     result = ladder_module.VerificationLadder(config).run(delta)
+    assert result.stage_map["V1"].metadata["functions"] == 1
+    assert result.stage_map["V1"].obligations
     assert result.certificate.status is Verdict.PROVED
     assert result.committable
     assert can_commit(result.certificate, require_valid_digest=True)

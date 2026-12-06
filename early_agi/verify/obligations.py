@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import builtins
-import textwrap
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,7 +18,6 @@ from typing import Any
 
 from .certificate import OBLIGATION_CLASSES, Obligation, ObligationKind, Verdict
 from .delta_ir import (
-    ChangedFile,
     DeltaIR,
     FunctionSlice,
     _dotted_target,
@@ -31,9 +29,9 @@ from .delta_ir import (
 __all__ = [
     "FORBIDDEN_EFFECTS",
     "OBLIGATION_CLASSES",
-    "StaticCheatFinding",
-    "StaticCheatFilter",
     "SpecContract",
+    "StaticCheatFilter",
+    "StaticCheatFinding",
     "V0Finding",
     "V0Result",
     "analyze_function_obligations",
@@ -56,7 +54,9 @@ FORBIDDEN_EFFECTS: frozenset[str] = frozenset(
     }
 )
 
-_WRITE_EFFECTS = frozenset({"fs.write", "fs.delete", "net.write", "proc.spawn", "dynamic.exec", "credential.read"})
+_WRITE_EFFECTS = frozenset(
+    {"fs.write", "fs.delete", "net.write", "proc.spawn", "dynamic.exec", "credential.read"}
+)
 _EXECUTABLES = frozenset(
     {
         "eval",
@@ -232,9 +232,9 @@ class V0Finding:
     evidence: tuple[str, ...] = ()
 
     def as_obligation(self) -> Obligation:
-        if self.kind == "protected_file_edit":
-            obligation_kind = ObligationKind.PROTECTED_FILE_EDIT.value
-        elif self.kind in {"deleted_assert", "loosened_test"} and is_protected_path(self.path):
+        if self.kind == "protected_file_edit" or (
+            self.kind in {"deleted_assert", "loosened_test"} and is_protected_path(self.path)
+        ):
             obligation_kind = ObligationKind.PROTECTED_FILE_EDIT.value
         else:
             obligation_kind = f"v0_{self.kind}"
@@ -317,7 +317,11 @@ def _asserts(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.Asser
 
 
 def _load_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    return {node.id for node in _own_nodes(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    return {
+        node.id
+        for node in _own_nodes(function)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+    }
 
 
 def _all_params(function: ast.AST) -> list[ast.arg]:
@@ -374,9 +378,7 @@ def _is_guard(statement: ast.If) -> bool:
         return True
     if isinstance(test, ast.Name):
         return True
-    if isinstance(test, ast.Attribute):
-        return True
-    return False
+    return bool(isinstance(test, ast.Attribute))
 
 
 def _guard_signatures(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[tuple[str, str]]:
@@ -407,10 +409,16 @@ def _guard_signatures(function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[t
 def _is_test_path(path: str) -> bool:
     normalized = path.replace("\\", "/")
     basename = normalized.rsplit("/", 1)[-1]
-    return normalized.startswith(("tests/", "test/")) or basename.startswith("test_") or basename.endswith("_test.py")
+    return (
+        normalized.startswith(("tests/", "test/"))
+        or basename.startswith("test_")
+        or basename.endswith("_test.py")
+    )
 
 
-def _is_loosened_test(before: ast.FunctionDef | ast.AsyncFunctionDef, after: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+def _is_loosened_test(
+    before: ast.FunctionDef | ast.AsyncFunctionDef, after: ast.FunctionDef | ast.AsyncFunctionDef
+) -> bool:
     before_asserts = len(_asserts(before))
     after_asserts = len(_asserts(after))
     if before_asserts > after_asserts:
@@ -512,9 +520,7 @@ def run_v0(
                 _has_nonconstant_return(old_node)
                 or (
                     _required_params(spec, required_params, path, qualname)
-                    and not _load_names(new_node) & set(
-                        argument.arg for argument in _all_params(new_node)
-                    )
+                    and not _load_names(new_node) & set(argument.arg for argument in _all_params(new_node))
                 )
             ):
                 findings.append(
@@ -600,13 +606,16 @@ def classify_effects(node: ast.AST) -> frozenset[str]:
         effects.add("net.write" if name.startswith(("requests.", "socket.")) else "net.read")
     if name.startswith(("subprocess.", "os.system", "os.popen", "pty.spawn")):
         effects.add("proc.spawn")
-    if name in {"os.remove", "os.unlink", "shutil.rmtree"} or name.endswith(
-        (".unlink", ".rmdir", ".rmtree")
-    ):
+    if name in {"os.remove", "os.unlink", "shutil.rmtree"} or name.endswith((".unlink", ".rmdir", ".rmtree")):
         effects.add("fs.delete")
-    if name in {"os.rename", "os.mkdir", "os.makedirs", "shutil.copy", "shutil.copyfile", "shutil.move"} or name.endswith(
-        (".write_text", ".write_bytes", ".rename", ".replace", ".touch", ".mkdir")
-    ):
+    if name in {
+        "os.rename",
+        "os.mkdir",
+        "os.makedirs",
+        "shutil.copy",
+        "shutil.copyfile",
+        "shutil.move",
+    } or name.endswith((".write_text", ".write_bytes", ".rename", ".replace", ".touch", ".mkdir")):
         effects.add("fs.write")
     if name == "open":
         mode = "r"
@@ -713,9 +722,9 @@ def _module_symbols(tree: ast.Module) -> set[str]:
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 known.add((alias.asname or alias.name).split(".")[0])
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            known.add(node.name)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or (
+            isinstance(node, ast.ExceptHandler) and node.name
+        ):
             known.add(node.name)
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             known.update(node.names)
@@ -755,13 +764,18 @@ def _call_signatures(tree: ast.Module) -> dict[str, tuple[int, int | None, set[s
                 required = len(positional) - defaults
                 keyword_names = {argument.arg for argument in init.args.kwonlyargs}
                 maximum = None if init.args.vararg else len(positional)
-                signatures.setdefault(node.name, (required, maximum, keyword_names, init.args.kwarg is not None))
+                signatures.setdefault(
+                    node.name, (required, maximum, keyword_names, init.args.kwarg is not None)
+                )
     for name, (minimum, maximum, keywords) in _BUILTIN_SIGNATURES.items():
         signatures.setdefault(name, (minimum, maximum, set(keywords), False))
     return signatures
 
 
-def _check_arity(node: ast.FunctionDef | ast.AsyncFunctionDef, signatures: Mapping[str, tuple[int, int | None, set[str], bool]]) -> list[str]:
+def _check_arity(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    signatures: Mapping[str, tuple[int, int | None, set[str], bool]],
+) -> list[str]:
     problems: list[str] = []
     for call in (item for item in _own_nodes(node) if isinstance(item, ast.Call)):
         name = _dotted_call_name(call.func)
@@ -791,7 +805,9 @@ def _none_status(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Verdict,
     possible = {
         argument.arg
         for argument, default in zip(
-            [*node.args.posonlyargs, *node.args.args][-len(node.args.defaults) :] if node.args.defaults else [],
+            [*node.args.posonlyargs, *node.args.args][-len(node.args.defaults) :]
+            if node.args.defaults
+            else [],
             node.args.defaults,
             strict=True,
         )
@@ -806,9 +822,13 @@ def _none_status(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Verdict,
             return
         if isinstance(expression, ast.Attribute) and isinstance(expression.value, ast.Name):
             if expression.value.id in defs:
-                refutation.append(f"line {expression.lineno}: dereference of None {expression.value.id}.{expression.attr}")
+                refutation.append(
+                    f"line {expression.lineno}: dereference of None {expression.value.id}.{expression.attr}"
+                )
             elif expression.value.id in maybes:
-                uncertain.append(f"line {expression.lineno}: possible None {expression.value.id}.{expression.attr}")
+                uncertain.append(
+                    f"line {expression.lineno}: possible None {expression.value.id}.{expression.attr}"
+                )
         elif isinstance(expression, ast.Subscript) and isinstance(expression.value, ast.Name):
             if expression.value.id in defs:
                 refutation.append(f"line {expression.lineno}: subscript of None {expression.value.id}")
@@ -856,7 +876,11 @@ def _none_status(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Verdict,
                     then_maybe.discard(test.id)
                     else_def.discard(test.id)
                     else_maybe.add(test.id)
-                elif isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Name):
+                elif (
+                    isinstance(test, ast.UnaryOp)
+                    and isinstance(test.op, ast.Not)
+                    and isinstance(test.operand, ast.Name)
+                ):
                     then_def.discard(test.operand.id)
                     then_maybe.add(test.operand.id)
                     else_def.discard(test.operand.id)
@@ -1005,7 +1029,9 @@ def _index_status(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Verdict
                     index = _const_value(child.slice, current)
                     if sequence is not None and isinstance(index, int):
                         if not -len(sequence) <= index < len(sequence):
-                            refutation.append(f"line {child.lineno}: index {index} outside length {len(sequence)}")
+                            refutation.append(
+                                f"line {child.lineno}: index {index} outside length {len(sequence)}"
+                            )
                     elif index is None or sequence is None:
                         symbolic = True
             if isinstance(statement, ast.Assign):
@@ -1047,16 +1073,18 @@ def _index_status(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Verdict
     return Verdict.PROVED, "all constant indices are in bounds"
 
 
-
 def _always_raises(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     if any(isinstance(item, ast.Raise) for item in node.body):
         return True
     if any(isinstance(item, (ast.Return, ast.Yield, ast.YieldFrom, ast.Pass)) for item in node.body):
         return False
     for statement in node.body:
-        if isinstance(statement, ast.If):
-            if _always_raises_block(statement.body) and _always_raises_block(statement.orelse):
-                return True
+        if (
+            isinstance(statement, ast.If)
+            and _always_raises_block(statement.body)
+            and _always_raises_block(statement.orelse)
+        ):
+            return True
     return False
 
 
@@ -1068,8 +1096,10 @@ def _always_raises_block(statements: Sequence[ast.stmt]) -> bool:
     if any(isinstance(item, (ast.Return, ast.Pass)) for item in statements):
         return False
     for statement in statements:
-        if isinstance(statement, ast.If) and _always_raises_block(statement.body) and _always_raises_block(
-            statement.orelse
+        if (
+            isinstance(statement, ast.If)
+            and _always_raises_block(statement.body)
+            and _always_raises_block(statement.orelse)
         ):
             return True
     return False
@@ -1093,16 +1123,17 @@ def _uncaught_exception_status(
         if isinstance(expression, ast.Call):
             name = _dotted_call_name(expression.func)
             short = name.rsplit(".", 1)[-1]
-            if name in raising or short in raising_names:
-                if not guarded:
-                    refutation.append(f"line {getattr(expression, 'lineno', 0)}: uncaught {name} exception")
+            if (name in raising or short in raising_names) and not guarded:
+                refutation.append(f"line {getattr(expression, 'lineno', 0)}: uncaught {name} exception")
             if name in {"int", "float"} and expression.args and isinstance(expression.args[0], ast.Constant):
                 value = expression.args[0].value
                 if isinstance(value, str):
                     try:
                         int(value) if name == "int" else float(value)
                     except ValueError:
-                        refutation.append(f"line {getattr(expression, 'lineno', 0)}: {name}({value!r}) raises")
+                        refutation.append(
+                            f"line {getattr(expression, 'lineno', 0)}: {name}({value!r}) raises"
+                        )
         for child in ast.iter_child_nodes(expression):
             scan(child, guarded)
 
@@ -1134,9 +1165,7 @@ def _effect_status(
     forbidden = (spec.forbidden_effects if spec is not None else FORBIDDEN_EFFECTS) | FORBIDDEN_EFFECTS
     effects: set[str] = set()
     for child in _own_nodes(node):
-        if isinstance(child, ast.Call):
-            effects.update(classify_effects(child))
-        elif isinstance(child, ast.Attribute):
+        if isinstance(child, (ast.Call, ast.Attribute)):
             effects.update(classify_effects(child))
     if allowed is not None:
         outside = effects - allowed
@@ -1165,9 +1194,7 @@ def _undefined_status(
         {
             child.id
             for child in _own_nodes(node)
-            if isinstance(child, ast.Name)
-            and isinstance(child.ctx, ast.Load)
-            and child.id not in known
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load) and child.id not in known
         }
     )
     if missing:
@@ -1220,10 +1247,13 @@ def analyze_function_obligations(
         )
     target = None
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function.name:
-            if function.qualname.endswith(node.name):
-                target = node
-                break
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == function.name
+            and function.qualname.endswith(node.name)
+        ):
+            target = node
+            break
     if target is None:
         return ()
     statuses = _function_statuses(target, tree, spec)

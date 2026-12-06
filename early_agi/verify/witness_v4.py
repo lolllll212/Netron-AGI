@@ -96,7 +96,7 @@ _BLOCKED_IMPORTS = frozenset(
     }
 )
 
-_RUNNER = r'''
+_RUNNER = r"""
 import builtins
 import contextlib
 import io
@@ -196,7 +196,7 @@ response = {
     "python": sys.version.split()[0],
 }
 json.dump(response, open(sys.argv[2], "w", encoding="utf-8"), allow_nan=False)
-'''.replace("__BLOCKED__", repr(sorted(_BLOCKED_IMPORTS)))
+""".replace("__BLOCKED__", repr(sorted(_BLOCKED_IMPORTS)))
 
 
 def _source_digest(source: str) -> str:
@@ -223,7 +223,9 @@ def _import_preamble(module_source: str) -> str:
             # Module constants are often required by the function; keep simple
             # literal assignments only.
             value = node.value
-            if isinstance(value, ast.Constant) and isinstance(value.value, (int, float, str, bool, type(None))):
+            if isinstance(value, ast.Constant) and isinstance(
+                value.value, (int, float, str, bool, type(None))
+            ):
                 try:
                     lines.append(ast.unparse(node))
                 except Exception:
@@ -243,7 +245,9 @@ def _with_preamble(function_source: str, module_source: str | None) -> str:
     return preamble + "\n\n" + function_source
 
 
-def _parameter_layout(function: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _parameter_layout(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
     positional = tuple(argument.arg for argument in [*function.args.posonlyargs, *function.args.args])
     keyword = tuple(argument.arg for argument in function.args.kwonlyargs)
     return positional, keyword
@@ -462,9 +466,7 @@ def build_input_space(
         probabilities = [
             tuple(max(0.01, value + jitter.uniform(-0.01, 0.01)) for value in row) for row in probabilities
         ]
-        probabilities = [
-            tuple(value / sum(row) for value in row) for row in probabilities
-        ]
+        probabilities = [tuple(value / sum(row) for value in row) for row in probabilities]
     return InputSpace(tuple(names), tuple(kinds), tuple(supports), tuple(probabilities))
 
 
@@ -679,7 +681,9 @@ class _Subprocess:
                 return [], True, f"witness subprocess exceeded {self.timeout:.1f}s"
             interrupted = time.perf_counter() - started > self.timeout
             if not response_path.is_file():
-                message = (completed.stderr or completed.stdout or "witness runner produced no response")[-2000:]
+                message = (completed.stderr or completed.stdout or "witness runner produced no response")[
+                    -2000:
+                ]
                 return [], interrupted, message
             try:
                 parsed = json.loads(response_path.read_text(encoding="utf-8"))
@@ -760,7 +764,11 @@ def _resolve_slice(
         ]
         if not candidates:
             node = next(
-                (item for item in ast.walk(tree) if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))),
+                (
+                    item
+                    for item in ast.walk(tree)
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ),
                 None,
             )
             if node is None:
@@ -854,7 +862,9 @@ class WitnessVerifier:
             "seed": self.seed,
         }
 
-        def evaluate(rows: Sequence[Mapping[str, Any]]) -> list[tuple[Mapping[str, Any], ExecutionOutcome, ExecutionOutcome | None]]:
+        def evaluate(
+            rows: Sequence[Mapping[str, Any]],
+        ) -> list[tuple[Mapping[str, Any], ExecutionOutcome, ExecutionOutcome | None]]:
             nonlocal samples, batches, timed_out, error
             cases = []
             for row in rows:
@@ -1004,10 +1014,7 @@ class WitnessVerifier:
     # -- replay ----------------------------------------------------------
     def replay(self, witness: Witness | Mapping[str, Any]) -> WitnessReplay:
         started = time.perf_counter()
-        if isinstance(witness, Witness):
-            payload = witness.payload
-        else:
-            payload = witness
+        payload = witness.payload if isinstance(witness, Witness) else witness
         function = str(payload.get("function", "f"))
         candidate = str(payload.get("candidate_source", ""))
         baseline = str(payload.get("baseline_source", "") or "")
@@ -1153,5 +1160,7 @@ def search_witnesses(
     )
 
 
-def replay_witness(witness: Witness | Mapping[str, Any], *, timeout: float = DEFAULT_TIMEOUT) -> WitnessReplay:
+def replay_witness(
+    witness: Witness | Mapping[str, Any], *, timeout: float = DEFAULT_TIMEOUT
+) -> WitnessReplay:
     return WitnessVerifier(timeout=timeout).replay(witness)
