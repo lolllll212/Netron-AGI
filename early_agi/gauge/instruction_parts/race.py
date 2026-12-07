@@ -15,6 +15,7 @@ serialized fallback and spends no escrow until the proof lands (pillar 2).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, cast
 
 from early_agi.core.branch_race import RaceConfig, run_branch_race
@@ -69,10 +70,16 @@ class _RaceOps(_FailPathOps):
         trigger = "volume_law" if volume_due else "frustration"
         run_id = f"gauge-race-{self.execution.run_index}-{trigger}"
         parent_hash = str(getattr(self.vm.kernel, "last_hash", "") or "")
+        serialized = bool(self.execution.plasticity.pop("race_serialized", False))
+        race_config = replace(
+            config,
+            serialized=config.serialized or serialized,
+            verify_candidates=config.verify_candidates or bool(escrow),
+        )
         try:
             result = run_branch_race(
                 source_root=self.vm.root,
-                config=config,
+                config=race_config,
                 sink=self.vm.sink,
                 sink_path=str(self.vm.sink.db_path),
                 run_id=run_id,
@@ -189,14 +196,52 @@ class _RaceOps(_FailPathOps):
         if tool_remaining is not None and tool_cap > 0.0:
             tool_cap = min(tool_cap, tool_remaining / max(1, branch_count))
 
-        # Disjointness of race footprints is not provable offline yet: record
-        # the obligation and downgrade to the serialized fallback without
-        # spending escrow on an unproved parallel race.
+        # Cross-partition V3 lock: every unproved/coupled pair selects the
+        # serialized fallback.  Read-only cut edges are passed separately to
+        # the workers' deny lists by run_branch_race.
         disjoint: dict[str, Any] = {
             "verification_ops": list(verification_ops),
+            "status": "UNKNOWN",
             "proved": False,
             "fallback": "serialized" if verification_ops else None,
         }
+        serialized = bool(verification_ops)
+        partition_paths = tuple(config.partition_paths)
+        if verification_ops and partition_paths:
+            from itertools import combinations
+
+            from early_agi.verify import verify_disjoint_footprints
+
+            file_map = config.fixture.file_map
+            groups = [{"sources": {path: file_map[path] for path in owned}} for owned in partition_paths]
+            verdicts = []
+            if len(groups) == 1:
+                serialized = False
+                disjoint["status"] = "DISJOINT"
+                disjoint["proved"] = True
+                disjoint["fallback"] = None
+            else:
+                for left, right in combinations(groups, 2):
+                    verdict = verify_disjoint_footprints(
+                        (left, right),
+                        boundary_symbols=config.read_only_paths,
+                    )
+                    verdicts.append(verdict.as_dict())
+                serialized = any(verdict["serialized"] for verdict in verdicts)
+                disjoint.update(
+                    {
+                        "status": "COUPLED" if serialized else "DISJOINT",
+                        "proved": not serialized,
+                        "fallback": "serialized" if serialized else None,
+                        "pairs": verdicts,
+                        "conflicts": [
+                            conflict
+                            for verdict in verdicts
+                            for conflict in [*verdict["conflicts"], *verdict["unknown"]]
+                        ],
+                    }
+                )
+        self.execution.plasticity["race_serialized"] = serialized
         total = budget * max(1, branch_count)
         tool_total = tool_cap * max(1, branch_count)
         reserved = int(float(share) * total) if share is not None else 0

@@ -395,6 +395,7 @@ def test_vm_runs_escrowed_race_and_commit_gate_refuses_without_cert(tmp_path):
         # and the race downgraded to the serialized fallback (pillar 2).
         assert escrow["disjointness"] == {
             "verification_ops": ["verify_disjoint_footprints"],
+            "status": "UNKNOWN",
             "proved": False,
             "fallback": "serialized",
         }

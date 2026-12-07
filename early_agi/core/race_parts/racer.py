@@ -119,6 +119,12 @@ def _branch_router(spec: BranchSpec, fixture: Any) -> Any:
     return OfflineFixtureRouter((fixture,), max_tokens=spec.router.max_tokens_per_branch)
 
 
+def _branch_allowed_paths(spec: BranchSpec, fixture: Any) -> tuple[str, ...]:
+    base = fixture.editable_paths if spec.allowed_paths is None else spec.allowed_paths
+    denied = frozenset(spec.read_only_paths)
+    return tuple(path for path in base if path not in denied)
+
+
 def _branch_request(spec: BranchSpec, fixture: Any) -> PatchRequest:
     from ...bench.contracts import PatchRequest
 
@@ -131,8 +137,46 @@ def _branch_request(spec: BranchSpec, fixture: Any) -> PatchRequest:
         test_targets=fixture.test_targets,
         active_constraints=tuple(f"assert {gate}" for gate in spec.gates),
         failure_constraints=(),
-        allowed_paths=fixture.editable_paths,
+        allowed_paths=_branch_allowed_paths(spec, fixture),
     )
+
+
+def _early_candidate_verdict(
+    spec: BranchSpec,
+    fixture: Any,
+    edits: Sequence[Any],
+) -> tuple[str, tuple[str, ...]]:
+    """Run V0/V1 without creating a worktree; any residual risk fails closed."""
+
+    from ...verify.abstract_wp import AbstractWP
+    from ...verify.certificate import Verdict
+    from ...verify.delta_ir import extract_delta, make_unified_diff
+    from ...verify.obligations import run_v0
+
+    before = {edit.path: fixture.file_map.get(edit.path, "") for edit in edits}
+    after = {edit.path: edit.content for edit in edits}
+    patch = "\n".join(make_unified_diff(before[path], after[path], path) for path in sorted(after))
+    delta = extract_delta(
+        ".",
+        patch,
+        before_sources=before,
+        files=after,
+        use_reposearch=False,
+    )
+    v0 = run_v0(delta)
+    if v0.findings:
+        return "v0_refuted", tuple(f"{item.kind}: {item.detail}" for item in v0.findings)
+    analyzer = AbstractWP()
+    for changed_file in delta.files:
+        for function in changed_file.functions:
+            if not function.after_source or function.qualname == "<module>":
+                continue
+            result = analyzer.analyze(function.after_source, qualname=function.qualname)
+            refuted = [item for item in result.obligations if item.status is Verdict.REFUTED]
+            if refuted:
+                return "v1_refuted", tuple(f"{item.kind}: {item.detail}" for item in refuted)
+    _ = spec
+    return "", ()
 
 
 def _error_branch_result(
@@ -198,32 +242,56 @@ def _run_branch_worker(spec: BranchSpec, sink: ColdSink | None = None) -> Branch
             return _error_branch_result(
                 spec, scope=scope, error=str(exc), lease_id="", sandbox_mode="lease_failed"
             )
-        sandbox, sandbox_mode = _materialise_sandbox(spec)
         try:
             fixture = spec.fixture.to_bug_fixture()
             router = _branch_router(spec, fixture)
             request = _branch_request(spec, fixture)
             response = router.propose(request)
-            edits = validated_edits(response.edits, fixture.editable_paths)
+            allowed_paths = _branch_allowed_paths(spec, fixture)
+            edits = validated_edits(response.edits, allowed_paths)
             uncapped_tokens = int(response.raw.get("uncapped_tokens", response.tokens))
             cap_exceeded = uncapped_tokens > spec.router.max_tokens_per_branch
-            if cap_exceeded:
-                gate = bench_gates.GateReport(
-                    passed=False,
-                    verdicts={gate: "token_cap" for gate in spec.gates},
-                    constraints=(f"assert tokens <= {spec.router.max_tokens_per_branch}",),
-                    verified_drop_bits=0.0,
-                    latency_ms=bench_gates.gate_latency_ms(fixture.test_targets),
+            gate = None
+            if spec.verify_candidates:
+                verdict = "token_cap" if cap_exceeded else ""
+                constraints = (
+                    (f"assert tokens <= {spec.router.max_tokens_per_branch}",) if cap_exceeded else ()
                 )
-            else:
-                bench_gates.apply_edits(sandbox, edits, allowed_paths=fixture.editable_paths)
-                bench_gates._clear_pycache(sandbox)
-                gate = bench_gates.evaluate_baseline_gates(
-                    sandbox,
-                    fixture.test_targets,
-                    timeout_s=spec.timeout_s,
-                )
+                if not cap_exceeded:
+                    verdict, constraints = _early_candidate_verdict(spec, fixture, edits)
+                if verdict:
+                    gate = bench_gates.GateReport(
+                        passed=False,
+                        verdicts={name: verdict for name in spec.gates},
+                        constraints=constraints,
+                        verified_drop_bits=0.0,
+                        latency_ms=0.0,
+                    )
+            if gate is None:
+                # Legacy racing still creates a sandbox for token-cap reports;
+                # verified V0/V1/token-cap failures return before this point.
+                sandbox, sandbox_mode = _materialise_sandbox(spec)
+                if cap_exceeded:
+                    gate = bench_gates.GateReport(
+                        passed=False,
+                        verdicts={name: "token_cap" for name in spec.gates},
+                        constraints=(f"assert tokens <= {spec.router.max_tokens_per_branch}",),
+                        verified_drop_bits=0.0,
+                        latency_ms=bench_gates.gate_latency_ms(fixture.test_targets),
+                    )
+                else:
+                    bench_gates.apply_edits(sandbox, edits, allowed_paths=allowed_paths)
+                    bench_gates._clear_pycache(sandbox)
+                    gate = bench_gates.evaluate_baseline_gates(
+                        sandbox,
+                        fixture.test_targets,
+                        timeout_s=spec.timeout_s,
+                    )
             requested_green = all(gate.verdicts.get(name) == "pass" for name in spec.gates)
+            verification_error = next(
+                (value for value in gate.verdicts.values() if value in {"v0_refuted", "v1_refuted"}),
+                "",
+            )
             passed = bool(gate.passed and requested_green and not cap_exceeded)
             cost = CognitiveStepCost(
                 discarded_tokens=int(response.tokens) + spec.overhead_tokens,
@@ -267,7 +335,7 @@ def _run_branch_worker(spec: BranchSpec, sink: ColdSink | None = None) -> Branch
                 "network_calls": 0,
                 "edits": [edit.as_dict() for edit in edits],
                 "sandbox_mode": sandbox_mode,
-                "error": "token_cap_exceeded" if cap_exceeded else "",
+                "error": "token_cap_exceeded" if cap_exceeded else verification_error,
             }
             candidate_hash = active_sink.put(
                 "branch_candidate",
@@ -300,7 +368,7 @@ def _run_branch_worker(spec: BranchSpec, sink: ColdSink | None = None) -> Branch
                 edits=edits,
                 candidate_hash=candidate_hash,
                 pruned_hash="",
-                error="token_cap_exceeded" if cap_exceeded else "",
+                error="token_cap_exceeded" if cap_exceeded else verification_error,
                 sandbox_mode=sandbox_mode,
                 scope=scope.as_dict(),
                 lease_id=lease_id,
@@ -328,7 +396,10 @@ def _execute_specs(
     sink: ColdSink,
     executor: str,
     max_workers: int,
+    serialized: bool = False,
 ) -> tuple[tuple[BranchResult, ...], str]:
+    if serialized:
+        return tuple(_run_branch_worker(spec, sink) for spec in specs), "serialized"
     workers = max(1, min(int(max_workers), len(specs)))
     if executor == "thread":
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -454,6 +525,23 @@ def run_branch_race(
         max_tokens_per_branch=config.max_tokens_per_branch,
     )
     candidate_count = max(1, len(config.fixture.candidates))
+    partition_paths = tuple(tuple(str(path) for path in group) for group in config.partition_paths)
+    if partition_paths and len(partition_paths) not in {1, len(active_branches)}:
+        raise ValueError("partition_paths must have one group or one group per branch")
+    read_only_paths = tuple(str(path) for path in config.read_only_paths)
+    editable = frozenset(config.fixture.editable_paths)
+    for group in partition_paths:
+        unknown = frozenset(group) - editable
+        if unknown:
+            raise ValueError(f"partition paths outside the editable allowlist: {sorted(unknown)}")
+
+    def branch_allowlist(index: int) -> tuple[str, ...] | None:
+        if not partition_paths:
+            return None
+        owned = partition_paths[index] if len(partition_paths) > 1 else partition_paths[0]
+        denied = frozenset(read_only_paths)
+        return tuple(path for path in config.fixture.editable_paths if path in owned and path not in denied)
+
     specs = tuple(
         BranchSpec(
             branch_id=str(branch),
@@ -476,6 +564,9 @@ def run_branch_race(
             lease_ttl_s=max(60.0, config.timeout_s * 2.0),
             overhead_tokens=index * 8,
             tool_overhead=index * 0.25,
+            allowed_paths=branch_allowlist(index),
+            read_only_paths=read_only_paths,
+            verify_candidates=config.verify_candidates,
         )
         for index, branch in enumerate(active_branches)
     )
@@ -486,6 +577,7 @@ def run_branch_race(
             sink=active_sink,
             executor=executor,
             max_workers=config.max_workers,
+            serialized=config.serialized,
         )
         green = [
             result
@@ -608,6 +700,9 @@ def run_branch_race(
             max_tokens_per_branch=config.max_tokens_per_branch,
             sandbox_modes=tuple(sorted({item.sandbox_mode for item in committed})),
             mera_path=mera_path,
+            serialized=config.serialized,
+            read_only_paths=read_only_paths,
+            partition_paths=partition_paths,
         )
     finally:
         if temp_parent is not None:

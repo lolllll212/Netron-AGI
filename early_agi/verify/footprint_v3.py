@@ -28,8 +28,10 @@ __all__ = [
     "Footprint",
     "FootprintAnalyzer",
     "FootprintResult",
+    "PartitionDisjointness",
     "analyze_footprint",
     "footprint_of",
+    "verify_disjoint_footprints",
 ]
 
 _PURE_BUILTINS = frozenset(
@@ -756,4 +758,322 @@ def footprint_of(
 ) -> Footprint:
     return FootprintAnalyzer(assume_pure=assume_pure).footprint(
         function, source=source, module_source=module_source
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cross-partition disjointness (Pillar 2)
+# ---------------------------------------------------------------------------
+
+_READ_ONLY_EFFECTS = frozenset({"fs.read", "io.read", "net.read"})
+
+
+@dataclass(frozen=True)
+class PartitionDisjointness:
+    """Conservative DISJOINT/COUPLED verdict for two execution partitions."""
+
+    status: str
+    conflicts: tuple[str, ...] = ()
+    unknown: tuple[str, ...] = ()
+    boundary_symbols: frozenset[str] = frozenset()
+    footprints: tuple[Footprint, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.status not in {"DISJOINT", "COUPLED"}:
+            raise ValueError("partition status must be DISJOINT or COUPLED")
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
+
+    @property
+    def disjoint(self) -> bool:
+        return self.status == "DISJOINT"
+
+    @property
+    def serialized(self) -> bool:
+        return not self.disjoint
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "disjoint": self.disjoint,
+            "serialized": self.serialized,
+            "conflicts": list(self.conflicts),
+            "unknown": list(self.unknown),
+            "boundary_symbols": sorted(self.boundary_symbols),
+            "footprints": [item.as_dict() for item in self.footprints],
+            "metadata": dict(self.metadata),
+        }
+
+
+def _merge_callee(caller: Footprint, callee: Footprint) -> Footprint:
+    return caller.merge(
+        Footprint(
+            reads=frozenset(item for item in callee.reads if "." in item),
+            writes=callee.writes,
+            effects=callee.effects,
+            calls=callee.calls,
+            unknown_calls=callee.unknown_calls,
+            loops=callee.loops,
+            recursive=callee.recursive,
+        )
+    )
+
+
+def _relative_module(path: str, module: str | None, level: int) -> str:
+    parts = path.replace("\\", "/").split("/")[:-1]
+    if level > 0:
+        parents = level - 1
+        if parents > len(parts):
+            return ""
+        parts = parts[: len(parts) - parents]
+    if module:
+        parts.extend(module.split("."))
+    return "/".join(parts) + ".py"
+
+
+def _import_targets(tree: ast.Module, path: str, sources: Mapping[str, str]) -> dict[str, tuple[str, str]]:
+    """Map imported call prefixes to (module path, symbol) in this source set."""
+
+    targets: dict[str, tuple[str, str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            base = _relative_module(path, node.module, node.level)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                module_file = "/".join([*base.rsplit(".py", 1)[0].split("/"), alias.name]) + ".py"
+                if module_file in sources:
+                    targets[local + "."] = (module_file, "")
+                else:
+                    targets[local] = (base, alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                module_path = alias.name.replace(".", "/") + ".py"
+                if module_path not in sources:
+                    continue
+                targets[alias.name + "."] = (module_path, "")
+                if alias.asname:
+                    targets[alias.asname + "."] = (module_path, "")
+    return targets
+
+
+def _resolve_cross_call(
+    path: str,
+    call: str,
+    imports: Mapping[str, tuple[str, str]],
+    functions: Mapping[tuple[str, str], Footprint],
+) -> tuple[str, str] | None:
+    for prefix, (module, symbol) in sorted(imports.items(), key=lambda item: -len(item[0])):
+        if prefix.endswith(".") and call.startswith(prefix):
+            candidate = (module, call[len(prefix) :].split(".", 1)[0])
+            if candidate in functions:
+                return candidate
+        elif call == prefix and (module, symbol) in functions:
+            return module, symbol
+    _ = path
+    return None
+
+
+def _sources_footprint(
+    sources: Mapping[str, str],
+    analyzer: FootprintAnalyzer,
+    resolver_sources: Mapping[str, str] | None = None,
+) -> Footprint:
+    """Analyze owned modules with a shared cross-file resolver context."""
+
+    normalized = {str(path).replace("\\", "/"): str(source) for path, source in sources.items()}
+    resolution = dict(normalized)
+    if resolver_sources is not None:
+        resolution.update(
+            {str(path).replace("\\", "/"): str(source) for path, source in resolver_sources.items()}
+        )
+    raw_functions: dict[tuple[str, str], Footprint] = {}
+    imports: dict[str, dict[str, tuple[str, str]]] = {}
+    module_level: dict[str, Footprint] = {}
+    for path, source in sorted(resolution.items()):
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            module_level[path] = Footprint(unknown_calls=frozenset({f"syntax_error:{path}"}))
+            continue
+        nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        imports[path] = _import_targets(tree, path, resolution)
+        if path in normalized:
+            synthetic = ast.parse("def __partition_module__():\n    pass\n").body[0]
+            builder = _Builder(synthetic, _module_functions(tree), assume_pure=analyzer.assume_pure)
+            builder.walk(tree.body)
+            module_level[path] = builder.metrics()
+        for node in nodes:
+            raw_functions[(path, node.name)] = analyzer.footprint(
+                node,
+                source=ast.unparse(node),
+                module_source=source,
+            )
+    memo: dict[tuple[str, str], Footprint] = {}
+
+    def compose(key: tuple[str, str], stack: tuple[tuple[str, str], ...]) -> Footprint:
+        if key in memo:
+            return memo[key]
+        if key in stack or len(stack) >= 8:
+            return Footprint(unknown_calls=frozenset({f"recursive:{key[1]}"}))
+        path, _name = key
+        footprint = raw_functions[key]
+        unknown: set[str] = set(footprint.unknown_calls)
+        resolved: set[str] = set()
+        for call in sorted(tuple(unknown)):
+            target = _resolve_cross_call(path, call, imports.get(path, {}), raw_functions)
+            if target is None or target in stack:
+                continue
+            unknown.discard(call)
+            resolved.add(call)
+            footprint = _merge_callee(footprint, compose(target, (*stack, key)))
+        unknown.update(footprint.unknown_calls)
+        unknown.difference_update(resolved)
+        footprint = Footprint(
+            reads=footprint.reads,
+            writes=footprint.writes,
+            effects=footprint.effects,
+            calls=footprint.calls,
+            params=footprint.params,
+            used_params=footprint.used_params,
+            returns=footprint.returns,
+            unknown_calls=frozenset(unknown),
+            loops=footprint.loops,
+            recursive=footprint.recursive,
+        )
+        memo[key] = footprint
+        return footprint
+
+    result = Footprint()
+    for path in sorted(normalized):
+        result = result.merge(module_level.get(path, Footprint()))
+    for key in sorted(raw_functions):
+        if key[0] in normalized:
+            result = result.merge(compose(key, ()))
+    return result
+
+
+def _coerce_partition(
+    value: Any,
+    analyzer: FootprintAnalyzer,
+    root: str | None,
+    resolver_sources: Mapping[str, str] | None = None,
+) -> Footprint:
+    if isinstance(value, Footprint):
+        return value
+    if isinstance(value, Mapping):
+        nested = value.get("footprint")
+        if isinstance(nested, Footprint):
+            base = nested
+        elif nested is not None:
+            base = _coerce_partition(nested, analyzer, root, resolver_sources)
+        else:
+            base = Footprint()
+        sources = value.get("sources")
+        if sources is None and value.get("files") is not None:
+            files = value["files"]
+            if isinstance(files, Mapping):
+                sources = files
+            elif root is not None:
+                from pathlib import Path
+
+                sources = {}
+                for path in files:
+                    try:
+                        sources[str(path)] = (Path(root) / str(path)).read_text(encoding="utf-8")
+                    except OSError:
+                        sources[str(path)] = "def __unreadable__():\n    unknown_call()\n"
+        if sources is not None:
+            base = base.merge(_sources_footprint(dict(sources), analyzer, resolver_sources))
+        unknown = set(base.unknown_calls)
+        unknown.update(str(item) for item in value.get("unanalyzed_calls", ()))
+        escaped = frozenset(str(item) for item in value.get("escaped_mutables", ()))
+        global_writes = frozenset(str(item) for item in value.get("global_writes", ()))
+        unknown.update(f"escaped:{item}" for item in escaped)
+        unknown.update(f"global:{item}" for item in global_writes)
+        return Footprint(
+            reads=base.reads | frozenset(str(item) for item in value.get("reads", ())),
+            writes=base.writes | global_writes | frozenset(str(item) for item in value.get("writes", ())),
+            effects=base.effects | frozenset(str(item) for item in value.get("effects", ())),
+            calls=base.calls,
+            params=base.params,
+            used_params=base.used_params,
+            returns=base.returns,
+            unknown_calls=frozenset(unknown),
+            loops=base.loops,
+            recursive=base.recursive,
+        )
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and root is not None:
+        return _coerce_partition({"files": value}, analyzer, root, resolver_sources)
+    raise TypeError("each partition must be a Footprint, mapping, or path sequence with root")
+
+
+def verify_disjoint_footprints(
+    partitions: Sequence[Any],
+    *,
+    root: str | None = None,
+    boundary_symbols: Iterable[str] = (),
+    import_graph: Mapping[str, Any] | None = None,
+    assume_pure: Iterable[str] = (),
+) -> PartitionDisjointness:
+    """Return DISJOINT only for a proved non-interacting partition pair.
+
+    ``partitions`` may contain two :class:`Footprint` objects, two mappings with
+    ``sources``/``files`` and optional footprint fields, or two path sequences
+    when ``root`` is supplied.  Unknown calls, escaped mutable state, global
+    writes, and side effects are always COUPLED.  Declared boundary symbols are
+    read-only: they may be shared by reads, but any write is a conflict.
+    """
+
+    if len(partitions) != 2:
+        raise ValueError("verify_disjoint_footprints expects exactly two partitions")
+    analyzer = FootprintAnalyzer(assume_pure=assume_pure)
+    # Indexing is optional enrichment only; AST verification remains the
+    # fallback when the native reposearch extension is unavailable.
+    indexed_files = 0
+    if root is not None:
+        try:
+            from .. import _native
+
+            indexed_files = len(_native.index_repo(root) or {})
+        except Exception:
+            indexed_files = 0
+    resolver_sources: dict[str, str] = {}
+    for partition in partitions:
+        if not isinstance(partition, Mapping):
+            continue
+        sources = partition.get("sources")
+        files = partition.get("files")
+        if isinstance(sources, Mapping):
+            resolver_sources.update({str(path): str(source) for path, source in sources.items()})
+        elif isinstance(files, Mapping):
+            resolver_sources.update({str(path): str(source) for path, source in files.items()})
+    left = _coerce_partition(partitions[0], analyzer, root, resolver_sources)
+    right = _coerce_partition(partitions[1], analyzer, root, resolver_sources)
+    boundary = frozenset(str(item) for item in boundary_symbols)
+    conflicts: set[str] = set()
+    unknown: set[str] = set()
+    for side, footprint in (("A", left), ("B", right)):
+        unknown.update(f"{side}:unanalyzed:{name}" for name in footprint.unknown_calls)
+        conflicts.update(f"{side}:effect:{name}" for name in footprint.effects - _READ_ONLY_EFFECTS)
+        conflicts.update(f"{side}:boundary_write:{name}" for name in footprint.writes & boundary)
+    for writer, reader, side in ((left, right, "A->B"), (right, left, "B->A")):
+        shared_reads = (writer.writes & reader.reads) - boundary
+        shared_writes = (writer.writes & reader.writes) - boundary
+        conflicts.update(f"{side}:read_write:{name}" for name in shared_reads)
+        conflicts.update(f"{side}:write_write:{name}" for name in shared_writes)
+    status = "COUPLED" if conflicts or unknown else "DISJOINT"
+    return PartitionDisjointness(
+        status=status,
+        conflicts=tuple(sorted(conflicts)),
+        unknown=tuple(sorted(unknown)),
+        boundary_symbols=boundary,
+        footprints=(left, right),
+        metadata={
+            "root": root,
+            "reposearch_files": indexed_files,
+            "import_graph_supplied": import_graph is not None,
+            "serialized": status == "COUPLED",
+        },
     )

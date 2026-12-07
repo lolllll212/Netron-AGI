@@ -96,8 +96,10 @@ from .footprint_v3 import (
     Footprint,
     FootprintAnalyzer,
     FootprintResult,
+    PartitionDisjointness,
     analyze_footprint,
     footprint_of,
+    verify_disjoint_footprints,
 )
 from .ladder import (
     LadderConfig,
@@ -181,6 +183,7 @@ __all__ = [
     "Obligation",
     "ObligationClass",
     "ObligationKind",
+    "PartitionDisjointness",
     "ReadOnlyDeccSchedule",
     "SMTCheck",
     "SMTResult",
@@ -245,6 +248,7 @@ __all__ = [
     "v0_filter",
     "verify",
     "verify_certificate_digest",
+    "verify_disjoint_footprints",
     "verify_signed_certificate",
     "wp_interval",
 ]
