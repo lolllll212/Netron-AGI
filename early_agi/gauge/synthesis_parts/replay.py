@@ -380,6 +380,15 @@ class _ReplayMixin:
             )
         )
 
+    @staticmethod
+    def _proof_regression_bounds(replay: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "min_eta_gain": float(replay.get("improvement", 0.0) or 0.0),
+            "new_task_eta_gain": float(replay.get("new_task_eta_gain", 0.0) or 0.0),
+            "historical_gate_pass_rate": float(replay.get("historical_gate_pass_rate", 0.0) or 0.0),
+            "candidate_gate_pass_rate": float(replay.get("candidate_gate_pass_rate", 0.0) or 0.0),
+        }
+
     def _archive_synthesis(
         self,
         name: str,
@@ -405,6 +414,9 @@ class _ReplayMixin:
                 "artifact": artifact.as_dict(),
             }
         )
+        if isinstance(artifact.payload.get("proof"), Mapping):
+            payload["proof"] = dict(artifact.payload["proof"])
+            payload["regression_bounds"] = self._proof_regression_bounds(replay)
         candidate_eta = float(replay.get("candidate_eta", 0.0) or 0.0)
         self.sink.put(
             "gauge_synthesis" if promoted else "gauge_synthesis_rejected",

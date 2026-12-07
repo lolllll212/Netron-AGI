@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from ..core.adaptation.co_adaptation import AutonomyProfile
+from ..core.adaptation.constraints import CegisSession, counterexamples_from_failure
 from ..core.adaptation.directives import AdaptationDirective, DirectivePool
 from ..core.cold_sink import canonical_json
 from ..core.kernel import ShiftArtifact
@@ -192,7 +193,42 @@ def parse_shift(data: Any, *, tokens: int = 0, latency_ms: float = 0.0) -> Shift
     return artifact
 
 
-class DualTierRouter:
+class _CegisRouterMixin:
+    """Bounded counterexample-guided repair shared by live and scripted routers."""
+
+    def _init_cegis(self, max_rounds: int) -> None:
+        self.cegis_session = CegisSession(max_rounds=max_rounds)
+
+    @staticmethod
+    def _with_hard_constraints(brief: Mapping[str, Any]) -> dict[str, Any]:
+        raw = brief.get("counterexamples", ())
+        if not raw:
+            return dict(brief)
+        examples = [example for item in raw for example in counterexamples_from_failure(item)]
+        constraints = list(brief.get("hard_constraints", ()))
+        for example in examples:
+            if example.constraint not in constraints:
+                constraints.append(example.constraint)
+        return {**brief, "hard_constraints": constraints[-8:]}
+
+    def execute_cegis(self, brief: Mapping[str, Any], evaluate: Any) -> TurnProposal:
+        """Execute/repair until green, repeated failure, or <=3 CEGIS rounds."""
+
+        current = dict(brief)
+        while True:
+            proposal = self.execute(current)
+            failure = evaluate(proposal)
+            if failure is None or failure is True:
+                return proposal
+            examples = counterexamples_from_failure(failure)
+            unique = self.cegis_session.register(examples)
+            if not unique:
+                raise RouterError("CEGIS stopped: repeated counterexample or exhausted round budget")
+            current = self._with_hard_constraints({**current, "counterexamples": unique})
+            current["cegis_round"] = self.cegis_session.rounds
+
+
+class DualTierRouter(_CegisRouterMixin):
     """Fast tier for execution, deep tier for reframing."""
 
     def __init__(
@@ -201,9 +237,11 @@ class DualTierRouter:
         deep: OpenAICompatibleClient,
         *,
         directive_pool: DirectivePool | None = None,
+        max_cegis_rounds: int = 3,
     ) -> None:
         self.fast = fast
         self.deep = deep
+        self._init_cegis(max_cegis_rounds)
         self.user_profile: AutonomyProfile | None = None
         self.directive_pool = directive_pool or DirectivePool()
 
@@ -262,6 +300,7 @@ class DualTierRouter:
         )
 
     def execute(self, brief: Mapping[str, Any]) -> TurnProposal:
+        brief = self._with_hard_constraints(brief)
         data, reply = self.fast.chat_json(self._messages(EXECUTOR_SYSTEM, brief))
         allowed = brief.get("files") if isinstance(brief, Mapping) else None
         return parse_turn(
@@ -272,6 +311,7 @@ class DualTierRouter:
         )
 
     def reason(self, brief: Mapping[str, Any]) -> ShiftArtifact:
+        brief = self._with_hard_constraints(brief)
         data, reply = self.deep.chat_json(self._messages(REASONER_SYSTEM, brief))
         return parse_shift(data, tokens=reply.tokens, latency_ms=reply.latency_ms)
 
@@ -285,7 +325,7 @@ class DualTierRouter:
         ]
 
 
-class ScriptedRouter:
+class ScriptedRouter(_CegisRouterMixin):
     """Deterministic stand-in: the same interface, no network."""
 
     def __init__(
@@ -295,11 +335,14 @@ class ScriptedRouter:
         *,
         strict: bool = False,
         directive_pool: DirectivePool | None = None,
+        max_cegis_rounds: int = 3,
     ) -> None:
         self._executions: deque[Any] = deque(executions)
         self._shifts: deque[Any] = deque(shifts)
+        self._init_cegis(max_cegis_rounds)
         self.strict = strict
         self.calls: list[str] = []
+        self.briefs: list[Mapping[str, Any]] = []
         self.user_profile: AutonomyProfile | None = None
         self.directive_pool = directive_pool or DirectivePool()
 
@@ -333,6 +376,8 @@ class ScriptedRouter:
 
     def execute(self, brief: Mapping[str, Any]) -> TurnProposal:
         self.calls.append("execute")
+        brief = self._with_hard_constraints(brief)
+        self.briefs.append(brief)
         allowed = brief.get("files") if isinstance(brief, Mapping) else None
         if not self._executions:
             if self.strict:
@@ -345,6 +390,8 @@ class ScriptedRouter:
 
     def reason(self, brief: Mapping[str, Any]) -> ShiftArtifact:
         self.calls.append("reason")
+        brief = self._with_hard_constraints(brief)
+        self.briefs.append(brief)
         if not self._shifts:
             if self.strict:
                 raise RouterError("no scripted shift left")
