@@ -14,12 +14,13 @@ from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
 from a2a.server.routes.rest_routes import create_rest_routes
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types import Part, Task, TaskState, TaskStatus
-from google.protobuf.json_format import ParseDict
+from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.struct_pb2 import Value
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from early_agi.bridge.workspace import PolicyCapExceeded, Workspace
 from early_agi.mcp.tools import GovernanceTools
@@ -191,6 +192,9 @@ def create_app(
     user_id=None,
     agent_id=None,
     executor=None,
+    signing_key=None,
+    signing_kid="netron-local",
+    signing_alg="HS256",
 ):
     tools = GovernanceTools(
         repo_path, sink_path=sink_path, user_id=user_id, agent_id=agent_id, allow_writes=allow_writes
@@ -198,12 +202,34 @@ def create_app(
     card = agent_card(base_url, require_key=bool(api_key))
     executor = executor or GovernedExecutor(tools)
     handler = DefaultRequestHandler(executor, InMemoryTaskStore(), card)
-    routes = [
-        *create_agent_card_routes(card),
-        *create_jsonrpc_routes(handler, "/rpc"),
-        *create_rest_routes(handler),
-    ]
+    routes = []
+    if signing_key is not None:
+        from .signing import jcs_bytes, sign_detached
+
+        key = signing_key.encode("utf-8") if isinstance(signing_key, str) else bytes(signing_key)
+
+        async def signed_card(_request):
+            payload = jcs_bytes(MessageToDict(card, preserving_proto_field_name=True))
+            envelope = sign_detached(payload, key=key, kid=signing_kid, alg=signing_alg)
+            return Response(
+                payload,
+                media_type="application/json",
+                headers={
+                    "X-JWS-Protected": envelope["protected"],
+                    "X-JWS-Signature": envelope["signature"],
+                },
+            )
+
+        routes.append(Route("/.well-known/agent-card.json", signed_card, methods=["GET"]))
+    routes.extend(
+        [
+            *create_agent_card_routes(card),
+            *create_jsonrpc_routes(handler, "/rpc"),
+            *create_rest_routes(handler),
+        ]
+    )
     middleware = [Middleware(LocalKeyMiddleware, key=api_key)] if api_key else []
     app = Starlette(routes=routes, middleware=middleware)
     app.state.executor = executor
+    app.state.signing_kid = signing_kid if signing_key is not None else None
     return app

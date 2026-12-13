@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -23,8 +24,10 @@ __all__ = [
     "InstantiationResult",
     "ProofCarryingMetadata",
     "anti_unify",
+    "export_quotient_agent",
     "instantiate_schema",
     "verify_node_assumptions",
+    "verify_quotient_export",
 ]
 
 _MAX_HOLE_RATIO = 0.35
@@ -291,7 +294,9 @@ class _Alignment:
 
 
 def _placeholder(key: str) -> str:
-    kind = key.split(":", 1)[0]
+    kind, separator, value = key.partition(":")
+    if separator and re.fullmatch(r"(?:LIT_[A-Z]+_\d+|fn\d+|arg\d+|v\d+|cls\d+)", value):
+        return value
     return f"{kind}_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:12]}"
 
 
@@ -612,6 +617,9 @@ def _binding_text(hole: AstHole, value: Any) -> str | None:
         return text if text.isidentifier() else None
     if hole.kind == "literal":
         expected = hole.node_kind
+        if isinstance(value, ast.Name):
+            prefix = "NONE" if expected == "NoneType" else expected.upper()
+            return value.id if re.fullmatch(rf"LIT_{prefix}_\d+", value.id) else None
         if expected == "NoneType":
             return "None" if value is None else None
         if type(value).__name__ != expected:
@@ -845,3 +853,449 @@ def verify_node_assumptions(
     if schema.proof is not None and (not schema.proof.proof_hash or not schema.proof.cert_digest):
         reasons.append("proof-carrying node is missing its certificate binding")
     return AssumptionVerdict(not reasons, tuple(reasons))
+
+
+# ---------------------------------------------------------------------------
+# A2A quotient-manifold export (no proprietary repository context)
+# ---------------------------------------------------------------------------
+
+
+class _AlphaRenamer(ast.NodeTransformer):
+    def __init__(self, holes: Sequence[AstHole] = ()) -> None:
+        self.names: dict[str, dict[str, str]] = {"fn": {}, "arg": {}, "v": {}, "cls": {}}
+        self.literals: dict[str, int] = {}
+        self.schema_holes = {_placeholder(hole.key): hole for hole in holes}
+        self.hole_names: dict[str, str] = {}
+        self.aliases: dict[str, str] = {}
+
+    def _name(self, kind: str, original: str) -> str:
+        mapping = self.names[kind]
+        if original not in mapping:
+            mapping[original] = f"{kind}{len(mapping)}"
+        renamed = mapping[original]
+        if original in self.schema_holes:
+            self.hole_names[original] = renamed
+        return renamed
+
+    def _literal(self, value: Any) -> ast.Name:
+        kind = type(value).__name__.upper().replace("NONEType", "NONE")
+        if kind == "NONETYPE":
+            kind = "NONE"
+        index = self.literals.get(kind, 0)
+        self.literals[kind] = index + 1
+        return ast.Name(id=f"LIT_{kind}_{index}", ctx=ast.Load())
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> Any:
+        node.name = self._name("fn", node.name)
+        self.generic_visit(node)
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> Any:
+        node.name = self._name("cls", node.name)
+        self.generic_visit(node)
+        return node
+
+    def visit_arg(self, node: ast.arg) -> Any:
+        node.arg = self._name("arg", node.arg)
+        self.generic_visit(node)
+        return node
+
+    def visit_keyword(self, node: ast.keyword) -> Any:
+        if node.arg is not None:
+            node.arg = self._name("v", node.arg)
+        self.generic_visit(node)
+        return node
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> Any:
+        if node.name is not None:
+            node.name = self._name("v", node.name)
+        self.generic_visit(node)
+        return node
+
+    def visit_Global(self, node: ast.Global) -> Any:
+        node.names = [self._name("v", name) for name in node.names]
+        return node
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> Any:
+        node.names = [self._name("v", name) for name in node.names]
+        return node
+
+    def visit_MatchAs(self, node: ast.MatchAs) -> Any:
+        if node.name is not None:
+            node.name = self._name("v", node.name)
+        self.generic_visit(node)
+        return node
+
+    def visit_MatchStar(self, node: ast.MatchStar) -> Any:
+        if node.name is not None:
+            node.name = self._name("v", node.name)
+        return node
+
+    def visit_MatchMapping(self, node: ast.MatchMapping) -> Any:
+        if node.rest is not None:
+            node.rest = self._name("v", node.rest)
+        self.generic_visit(node)
+        return node
+
+    def visit_MatchClass(self, node: ast.MatchClass) -> Any:
+        node.kwd_attrs = [self._name("v", name) for name in node.kwd_attrs]
+        self.generic_visit(node)
+        return node
+
+    def visit_TypeVar(self, node: ast.TypeVar) -> Any:
+        node.name = self._name("v", node.name)
+        self.generic_visit(node)
+        return node
+
+    visit_ParamSpec = visit_TypeVar
+    visit_TypeVarTuple = visit_TypeVar
+
+    def visit_Name(self, node: ast.Name) -> Any:
+        if node.id in self.aliases:
+            node.id = self.aliases[node.id]
+            return node
+        schema_hole = self.schema_holes.get(node.id)
+        if schema_hole is not None:
+            if schema_hole.kind == "literal":
+                dummy = {
+                    "int": 0,
+                    "float": 0.0,
+                    "str": "",
+                    "bytes": b"",
+                    "bool": False,
+                    "NoneType": None,
+                }.get(schema_hole.node_kind, 0)
+                replacement = self._literal(dummy)
+                self.hole_names[node.id] = replacement.id
+                return replacement
+            if schema_hole.node_kind == "FunctionName":
+                node.id = self._name("fn", node.id)
+            elif schema_hole.node_kind == "arg":
+                node.id = self._name("arg", node.id)
+            else:
+                node.id = self._name("v", node.id)
+        elif node.id not in _PURE_BUILTINS:
+            node.id = self._name("v", node.id)
+        return node
+
+    def visit_Attribute(self, node: ast.Attribute) -> Any:
+        node.attr = self._name("v", node.attr)
+        self.generic_visit(node)
+        return node
+
+    def visit_Constant(self, node: ast.Constant) -> Any:
+        if node.value is Ellipsis:
+            return node
+        return self._literal(node.value)
+
+
+def _strip_module(tree: ast.Module) -> ast.Module:
+    for node in ast.walk(tree):
+        for field_name in ("body", "orelse", "finalbody"):
+            statements = getattr(node, field_name, None)
+            if not isinstance(statements, list):
+                continue
+            setattr(
+                node,
+                field_name,
+                [
+                    statement
+                    for statement in statements
+                    if not isinstance(statement, (ast.Import, ast.ImportFrom))
+                    and not (
+                        isinstance(statement, ast.Expr)
+                        and isinstance(statement.value, ast.Constant)
+                        and isinstance(statement.value.value, str)
+                    )
+                ],
+            )
+    return tree
+
+
+def _normalized_source(source: str, holes: Sequence[AstHole] = ()) -> tuple[str, Any]:
+    tree = _strip_module(ast.parse(source))
+    renamer = _AlphaRenamer(holes)
+    tree = renamer.visit(tree)
+    normalized = ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+    return normalized, renamer
+
+
+def _normalized_expression(source: str, renamer: _AlphaRenamer) -> str:
+    try:
+        expression = ast.parse(source, mode="eval").body
+    except SyntaxError as exc:
+        raise ValueError("quotient contract predicate is not a valid expression") from exc
+    expression = renamer.visit(expression)
+    return ast.unparse(ast.fix_missing_locations(expression))
+
+
+def _normalized_assumptions(
+    assumptions: Sequence[str],
+    renamer: _AlphaRenamer,
+    hole_keys: Mapping[str, str],
+) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for assumption in assumptions:
+        kind, separator, payload = assumption.partition(":")
+        if not separator:
+            raise ValueError(f"malformed quotient assumption: {assumption!r}")
+        if kind == "pure_builtin":
+            if payload not in _PURE_BUILTINS:
+                raise ValueError(f"unsupported quotient builtin assumption: {payload!r}")
+            normalized.append(assumption)
+        elif kind == "signature":
+            _name, slash, arity = payload.rpartition("/")
+            normalized.append(f"signature:*{slash}{arity}")
+        elif kind == "precondition":
+            normalized.append(f"precondition:{_normalized_expression(payload, renamer)}")
+        elif kind == "type":
+            hole, _, expected = payload.partition(":")
+            if hole not in hole_keys:
+                raise ValueError(f"quotient assumption references an unknown hole: {hole!r}")
+            normalized.append(f"type:{hole_keys[hole]}:{expected}")
+        else:
+            raise ValueError(f"unsupported quotient assumption kind: {kind!r}")
+    return tuple(normalized)
+
+
+def _tree_values(root: ast.AST) -> list[tuple[tuple[str | int, ...], Any]]:
+    result: list[tuple[tuple[str | int, ...], Any]] = []
+
+    def visit(value: Any, path: tuple[str | int, ...]) -> None:
+        result.append((path, value))
+        if isinstance(value, ast.AST):
+            for field_name in value._fields:
+                visit(getattr(value, field_name), (*path, field_name))
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                visit(item, (*path, index))
+
+    visit(root, ())
+    return result
+
+
+def _normalized_hole_path(
+    values: Sequence[tuple[tuple[str | int, ...], Any]],
+    hole: AstHole,
+    placeholder: str,
+) -> tuple[str | int, ...]:
+    if hole.node_kind in {"arg", "FunctionName"}:
+        field_name = "arg" if hole.node_kind == "arg" else "name"
+        candidates = [
+            path for path, value in values if value == placeholder and path and path[-1] == field_name
+        ]
+    else:
+        candidates = [
+            path for path, value in values if isinstance(value, ast.Name) and value.id == placeholder
+        ]
+    if not candidates:
+        raise ValueError(f"normalized quotient hole {placeholder!r} has no AST path")
+    return candidates[0]
+
+
+def _literal_node_kind(placeholder: str) -> str:
+    match = re.fullmatch(r"LIT_([A-Z]+)_\d+", placeholder)
+    kinds = {
+        "INT": "int",
+        "FLOAT": "float",
+        "STR": "str",
+        "BYTES": "bytes",
+        "BOOL": "bool",
+        "NONE": "NoneType",
+    }
+    if match is None or match.group(1) not in kinds:
+        raise ValueError(f"unsupported normalized literal placeholder {placeholder!r}")
+    return kinds[match.group(1)]
+
+
+def _schema_for_export(node: AstEditSchema | Mapping[str, Any]) -> AstEditSchema:
+    if isinstance(node, AstEditSchema):
+        return node
+    payload = node.get("payload")
+    if isinstance(payload, Mapping):
+        if int(node.get("scale", 0)) < 2 or payload.get("quarantined"):
+            raise ValueError("quotient export requires a promoted, non-quarantined L2 node")
+        raw = payload.get("schema")
+    else:
+        if "scale" in node and int(node["scale"]) < 2:
+            raise ValueError("quotient export requires a promoted L2 node")
+        raw = node.get("schema", node)
+    if not isinstance(raw, Mapping) or "template" not in raw:
+        raise ValueError("quotient export expects an AstEditSchema or schema node")
+    return AstEditSchema.from_mapping(raw)
+
+
+def export_quotient_agent(node: AstEditSchema | Mapping[str, Any]) -> dict[str, Any]:
+    """Export only normalized structure and telemetry from an L2 proof node."""
+
+    schema = _schema_for_export(node)
+    proof = schema.proof
+    if proof is None:
+        raise ValueError("quotient export requires proof-carrying metadata")
+    source, renamer = _normalized_source(schema.template, schema.holes)
+    tree_values = _tree_values(ast.parse(source))
+    holes: list[dict[str, Any]] = []
+    hole_keys: dict[str, str] = {}
+    literal_holes: set[str] = set()
+    for hole in schema.holes:
+        original_placeholder = _placeholder(hole.key)
+        placeholder = renamer.hole_names.get(original_placeholder)
+        if placeholder is None:
+            raise ValueError(f"quotient hole {hole.kind!r} was removed during normalization")
+        new_key = f"{hole.kind}:{placeholder}"
+        hole_keys[hole.key] = new_key
+        if hole.kind == "symbol" and hole.values:
+            try:
+                original_name = ast.literal_eval(hole.values[0])
+            except (SyntaxError, ValueError):
+                original_name = None
+            if isinstance(original_name, str):
+                renamer.aliases[original_name] = placeholder
+        holes.append(
+            {
+                "key": new_key,
+                "kind": hole.kind,
+                "node_kind": hole.node_kind,
+                "path": list(_normalized_hole_path(tree_values, hole, placeholder)),
+            }
+        )
+        if hole.kind == "literal":
+            literal_holes.add(placeholder)
+    for path, value in tree_values:
+        if not isinstance(value, ast.Name) or not re.fullmatch(r"LIT_[A-Z]+_\d+", value.id):
+            continue
+        if value.id in literal_holes:
+            continue
+        literal_holes.add(value.id)
+        holes.append(
+            {
+                "key": f"literal:{value.id}",
+                "kind": "literal",
+                "node_kind": _literal_node_kind(value.id),
+                "path": list(path),
+            }
+        )
+    assumptions = _normalized_assumptions(schema.assumptions, renamer, hole_keys)
+    predicate = "can_commit"
+    if proof is not None and proof.predicate != "can_commit":
+        predicate = _normalized_expression(proof.predicate, renamer)
+    structural = {"normalized_ast_sha256": hashlib.sha256(source.encode("utf-8")).hexdigest()}
+    verification_digest = proof.cert_digest
+    proof_payload = proof.as_dict()
+    proof_payload["assumptions"] = list(assumptions)
+    proof_payload["predicate"] = predicate
+    artifact = {
+        "kind": "a2a_quotient_agent",
+        "schema_version": 1,
+        "source": source,
+        "holes": list(holes),
+        "assumptions": list(assumptions),
+        "predicate": predicate,
+        "structural_signature": structural,
+        "proof": proof_payload,
+        "verification_digest": verification_digest,
+        "eta_cog_gain": proof.eta_cog_gain,
+        "regression_bounds": _plain(proof.regression_bounds),
+        "candidate": True,
+    }
+    verify_quotient_export(artifact, source_values=(schema.template,))
+    return artifact
+
+
+def _source_identifiers(source: str) -> set[str]:
+    tree = ast.parse(source)
+    identifiers = {
+        node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id not in _PURE_BUILTINS
+    }
+    identifiers.update(
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    )
+    identifiers.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
+    identifiers.update(node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute))
+    for node in ast.walk(tree):
+        for field_name in ("name", "arg", "attr", "rest"):
+            value = getattr(node, field_name, None)
+            if isinstance(value, str) and value and value not in _PURE_BUILTINS:
+                identifiers.add(value)
+        for field_name in ("names", "kwd_attrs"):
+            for value in getattr(node, field_name, ()):
+                if isinstance(value, str) and value and value not in _PURE_BUILTINS:
+                    identifiers.add(value)
+    return identifiers
+
+
+def verify_quotient_export(artifact: Mapping[str, Any], *, source_values: Sequence[str] = ()) -> bool:
+    """Fail if source identifiers, concrete literals, paths, or docstrings leak."""
+
+    import re
+
+    encoded = json.dumps(_plain(artifact), sort_keys=True, ensure_ascii=False)
+    secrets: set[str] = set()
+    for source in source_values:
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            secrets.add(source)
+            continue
+        secrets.update(_source_identifiers(source))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)) and node.value:
+                secrets.add(str(node.value))
+    for secret in sorted(secrets):
+        if not secret:
+            continue
+        if len(secret) >= 3 and secret in encoded:
+            raise ValueError(f"quotient export leaked source token {secret!r}")
+        if len(secret) < 3 and re.search(rf"\b{re.escape(secret)}\b", encoded):
+            raise ValueError(f"quotient export leaked source identifier {secret!r}")
+    if re.search(
+        r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[\\/]|\.py(?:[\\/\"'])|(?:repo|workspace|root)[\\/])", encoded
+    ):
+        raise ValueError("quotient export contains a repository path")
+    source = artifact.get("source")
+    if not isinstance(source, str):
+        raise ValueError("quotient artifact is missing normalized source")
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise ValueError("quotient artifact retains an import")
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            raise ValueError("quotient artifact retains a docstring")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and node.value is not Ellipsis:
+            raise ValueError("quotient artifact retains a concrete literal")
+        if (
+            isinstance(node, ast.Name)
+            and node.id not in _PURE_BUILTINS
+            and not re.fullmatch(r"(?:(?:fn|arg|v|cls)\d+|LIT_[A-Z]+_\d+)", node.id)
+        ):
+            raise ValueError(f"quotient artifact retains identifier {node.id!r}")
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not re.fullmatch(
+            r"(?:fn|cls)\d+", node.name
+        ):
+            raise ValueError(f"quotient artifact retains definition name {node.name!r}")
+        if isinstance(node, ast.arg) and not re.fullmatch(r"arg\d+", node.arg):
+            raise ValueError(f"quotient artifact retains argument name {node.arg!r}")
+        if isinstance(node, ast.Attribute) and not re.fullmatch(r"(?:v\d+|LIT_[A-Z]+_\d+)", node.attr):
+            raise ValueError(f"quotient artifact retains attribute {node.attr!r}")
+        for field_name in ("name", "arg", "attr", "rest"):
+            value = getattr(node, field_name, None)
+            if (
+                isinstance(value, str)
+                and value
+                and not re.fullmatch(r"(?:(?:fn|arg|v|cls)\d+|LIT_[A-Z]+_\d+)", value)
+            ):
+                raise ValueError(f"quotient artifact retains identifier {value!r}")
+        for field_name in ("names", "kwd_attrs"):
+            for value in getattr(node, field_name, ()):
+                if isinstance(value, str) and value and not re.fullmatch(r"v\d+", value):
+                    raise ValueError(f"quotient artifact retains identifier {value!r}")
+    return True
