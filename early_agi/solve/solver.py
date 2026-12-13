@@ -23,6 +23,25 @@ REPRODUCER_SOURCE_LIMIT = 16000
 REPRODUCER_SOURCE_FILES = 3
 _TRUNCATED_SOURCE = "\n...[truncated]...\n"
 
+# Rejection stages for MODEL_STEP telemetry
+REJECTION_STAGES = frozenset(
+    {
+        "ACCEPT",
+        "V0",
+        "V1",
+        "V2",
+        "V3",
+        "V4",
+        "V5",
+        "V6",
+        "hunk_error",
+        "format_error",
+        "duplicate_read",
+        "timeout",
+        "pending",
+    }
+)
+
 
 def _bounded_reproducer_sources(localized, source_text, limit=REPRODUCER_SOURCE_LIMIT):
     """Scope reproducer context to explicit files (or top 3) under a hard cap."""
@@ -288,6 +307,8 @@ def solve(
                 }
             recalled = memory.recall(prompt, baseline) if memory else []
             replay_pending = bool(recalled)
+            # Persistent turn state for append-only KV prefix (reset at attempt boundaries)
+            turn_state = None
             for attempt in range(max_attempts + int(replay_pending)):
                 replaying = replay_pending
                 replay_pending = False
@@ -312,13 +333,28 @@ def solve(
                     consecutive_noop = 0
                     seen_read_windows = set()
                     capability_failure = False
-                    for _ in range(0 if replaying else max_steps):
+                    turn_state = None
+                    # Reset turn state at attempt boundary (after rollback)
+                    if live and hasattr(router, "_build_initial_messages"):
+                        # Get initial context for this attempt
+                        context = {
+                            "prompt": prompt,
+                            "localization": localized,
+                            "observations": [],
+                        }
+                        if baseline_context:
+                            context["baseline"] = baseline_context
+                        if generated_context:
+                            context["generated_reproducer"] = generated_context
+                        turn_state = router._build_initial_messages(context, False)
+                    for step_index in range(0 if replaying else max_steps):
                         if time.monotonic() > deadline:
                             raise PolicyError("task time budget exceeded")
                         if not live and (result.requests >= max_requests or result.tokens >= max_tokens):
                             raise PolicyError("token/request budget exhausted")
                         if not live:
                             result.requests += 1
+                        # Build context with current observations (append-only)
                         context = {
                             "prompt": prompt,
                             "localization": localized,
@@ -330,27 +366,100 @@ def solve(
                             context["baseline"] = baseline_context
                         if generated_context:
                             context["generated_reproducer"] = generated_context
-                        response = router.next(context, max_tokens - result.tokens)
-                        usage = response.get("tokens")
+                        # For live mode with TurnState, append new observations as user messages
+                        if live and turn_state is not None:
+                            # Append new observations since last step as user message
+                            new_obs = _model_observations(result.observations, attempt_observation_start)
+                            if new_obs:
+                                # Wrap in object for consistent message format
+                                turn_state.append_user(
+                                    json.dumps(
+                                        {"observations": new_obs},
+                                        default=str,
+                                        sort_keys=True,
+                                        separators=(",", ":"),
+                                    )
+                                )
+                            response = router.request_with_turn_state(turn_state, max_tokens - result.tokens)
+                        else:
+                            response = router.next(context, max_tokens - result.tokens)
+                        # Handle both response formats (legacy and new with prefix_sha256)
+                        if isinstance(response, dict):
+                            prefix_sha256 = response.get("prefix_sha256", "")
+                            usage = response.get("tokens", 0)
+                            step_error = response.get("step_error")
+                            actions = response.get("actions", [])
+                            root_cause = response.get("root_cause", "")
+                        else:
+                            prefix_sha256 = ""
+                            usage = response.get("tokens", 0) if hasattr(response, "get") else 0
+                            step_error = response.get("step_error") if hasattr(response, "get") else None
+                            actions = response.get("actions", []) if hasattr(response, "get") else []
+                            root_cause = ""
                         if type(usage) is not int or usage < 0:
                             raise PolicyError("router must declare nonnegative token usage")
                         if not live:
                             result.tokens += usage
                         if result.tokens > max_tokens:
                             raise PolicyError("token budget exceeded")
-                        step_error = response.get("step_error")
                         if step_error is not None and not isinstance(step_error, str):
                             step_error = str(step_error)
+                        # Determine rejection stage
+                        rejection_stage = "pending"
+                        if step_error:
+                            if (
+                                "duplicate_read" in str(step_error).lower()
+                                or "already read" in str(step_error).lower()
+                            ):
+                                rejection_stage = "duplicate_read"
+                            elif (
+                                "format" in str(step_error).lower()
+                                or "json" in str(step_error).lower()
+                                or "malformed" in str(step_error).lower()
+                            ):
+                                rejection_stage = "format_error"
+                            elif "hunk" in str(step_error).lower() or "apply" in str(step_error).lower():
+                                rejection_stage = "hunk_error"
+                            elif "timeout" in str(step_error).lower():
+                                rejection_stage = "timeout"
+                            else:
+                                rejection_stage = "format_error"
+                        elif actions:
+                            rejection_stage = "ACCEPT"
+                        # Log extended MODEL_STEP to ColdSink
                         if memory:
+                            # Extract token breakdown from router accounting if available
+                            prompt_tokens = cached_tokens = completion_tokens = reasoning_tokens = 0
+                            if hasattr(router, "accounting") and hasattr(router.accounting, "last_usage"):
+                                last_usage = router.accounting.last_usage
+                                if isinstance(last_usage, dict):
+                                    prompt_tokens = last_usage.get("prompt_tokens", 0)
+                                    cached_tokens = last_usage.get("prompt_tokens_details", {}).get(
+                                        "cached_tokens", 0
+                                    )
+                                    completion_tokens = last_usage.get("completion_tokens", 0)
+                                    reasoning_tokens = last_usage.get("completion_tokens_details", {}).get(
+                                        "reasoning_tokens", 0
+                                    )
                             memory.event(
                                 "MODEL_STEP",
                                 tier=getattr(router, "tier", "script"),
                                 tokens=usage,
                                 step_error=step_error,
+                                prefix_sha256=prefix_sha256,
+                                root_cause=root_cause,
+                                action_json=json.dumps({"actions": actions}, sort_keys=True)
+                                if actions
+                                else "{}",
+                                prompt_tokens=prompt_tokens,
+                                cached_tokens=cached_tokens,
+                                completion_tokens=completion_tokens,
+                                reasoning_tokens=reasoning_tokens,
+                                model=getattr(router, "tier", "unknown"),
+                                attempt=attempt,
+                                step=step_index,
+                                rejection_stage=rejection_stage,
                             )
-                        actions = response.get("actions", [])
-                        if not isinstance(actions, list) or len(actions) > 1:
-                            raise PolicyError("one tool action per step required")
                         problem = step_error
                         step_failed = bool(step_error)
                         if step_error:

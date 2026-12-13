@@ -162,6 +162,7 @@ class OpenAICompatibleClient:
         messages: Sequence[Mapping[str, str]],
         *,
         json_mode: bool = False,
+        json_schema: dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         timeout: float | None = None,
@@ -172,7 +173,12 @@ class OpenAICompatibleClient:
             "temperature": self.temperature if temperature is None else float(temperature),
             "stream": False,
         }
-        if json_mode:
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "tool_action", "strict": True, "schema": json_schema},
+            }
+        elif json_mode:
             payload["response_format"] = {"type": "json_object"}
         if max_tokens is not None:
             payload["max_tokens"] = int(max_tokens)
@@ -251,7 +257,9 @@ class OpenAICompatibleClient:
     def chat_json(
         self,
         messages: Sequence[Mapping[str, str]],
+        *,
+        json_schema: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[Any, LLMReply]:
-        reply = self.chat(messages, json_mode=True, **kwargs)
+        reply = self.chat(messages, json_mode=(json_schema is None), json_schema=json_schema, **kwargs)
         return extract_json(reply.text), reply
