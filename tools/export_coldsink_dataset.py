@@ -6,13 +6,15 @@ Usage:
         --out-sft /path/to/sft.jsonl --out-dpo /path/to/dpo.jsonl \
         --max-root-cause-chars 800
 
-The exporter groups MODEL_STEP records by identical prefix_sha256 to produce
-turn-level DPO pairs from the same KV prefix.
+SFT contains only verified ACCEPT steps. DPO pairs require the exact same
+``prefix_sha256`` *and* byte-identical ``messages_json`` snapshot, so divergent
+multi-turn episodes are never paired.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import defaultdict
@@ -21,23 +23,8 @@ from typing import Any
 
 from early_agi.core.cold_sink import ColdSink
 
-
-def _is_verified_accept(payload: dict[str, Any]) -> bool:
-    """Check if a MODEL_STEP represents a verified ACCEPT (cleared V0-V6)."""
-    return (
-        payload.get("rejection_stage") == "ACCEPT"
-        and payload.get("kind") == "solve_event"
-        and payload.get("directive") == "MODEL_STEP"
-        and len(payload.get("root_cause", "")) <= 800
-    )
-
-
-def _is_rejected_step(payload: dict[str, Any]) -> str | None:
-    """Return rejection stage if this is a rejected step, else None."""
-    if payload.get("kind") != "solve_event" or payload.get("directive") != "MODEL_STEP":
-        return None
-    stage = payload.get("rejection_stage")
-    if stage in {
+REJECTED_STAGES = frozenset(
+    {
         "V0",
         "V1",
         "V2",
@@ -49,36 +36,72 @@ def _is_rejected_step(payload: dict[str, Any]) -> str | None:
         "format_error",
         "duplicate_read",
         "timeout",
-    }:
-        return stage
-    return None
+    }
+)
 
 
-def _build_sft_messages(records: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Build OpenAI-format messages from a sequence of MODEL_STEP records for SFT."""
-    messages = []
+def _records(records):
+    """Yield non-reproducer MODEL_STEP payloads only."""
     for record in records:
-        payload = record["payload"]
+        payload = record.payload
         if payload.get("directive") != "MODEL_STEP":
             continue
-        root_cause = payload.get("root_cause", "")
-        actions = payload.get("action_json", "{}")
-        try:
-            action_data = json.loads(actions)
-        except json.JSONDecodeError:
-            action_data = {}
-        assistant_content = json.dumps(
-            {
-                "root_cause": root_cause,
-                **action_data,
-            },
-            sort_keys=True,
-        )
-        messages.append({"role": "assistant", "content": assistant_content})
-        # Tool observation would be a user message in training format
-        if payload.get("step_error"):
-            messages.append({"role": "user", "content": f"Error: {payload['step_error']}"})
+        if payload.get("reproducer"):
+            continue
+        yield record
+
+
+def _prompt_messages(payload: dict[str, Any]) -> list[dict[str, Any]] | None:
+    raw = payload.get("messages_json")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        messages = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(messages, list) or not messages:
+        return None
+    if any(not isinstance(item, dict) for item in messages):
+        return None
     return messages
+
+
+def _action(payload: dict[str, Any], max_root_cause_chars: int) -> dict[str, Any] | None:
+    raw = payload.get("action_json")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    root_cause = value.get("root_cause", payload.get("root_cause", ""))
+    if not isinstance(root_cause, str) or len(root_cause) > max_root_cause_chars:
+        return None
+    actions = value.get("actions")
+    if not isinstance(actions, list):
+        return None
+    done = value.get("done", False)
+    if not isinstance(done, bool):
+        done = bool(done)
+    return {"root_cause": root_cause, "actions": actions, "done": done}
+
+
+def _accepted(payload: dict[str, Any]) -> bool:
+    return payload.get("rejection_stage") == "ACCEPT"
+
+
+def _rejected_stage(payload: dict[str, Any]) -> str | None:
+    stage = payload.get("rejection_stage")
+    return stage if stage in REJECTED_STAGES else None
+
+
+def _prefix_matches(payload: dict[str, Any], messages_json: str) -> bool:
+    prefix = payload.get("prefix_sha256")
+    if not isinstance(prefix, str) or len(prefix) != 64:
+        return False
+    return hashlib.sha256(messages_json.encode("utf-8")).hexdigest() == prefix
 
 
 def export_dataset(
@@ -87,110 +110,100 @@ def export_dataset(
     out_dpo: str | None,
     max_root_cause_chars: int = 800,
 ) -> dict[str, int]:
-    """Export SFT and DPO datasets from ColdSink telemetry."""
+    """Export verified SFT episodes and exact-prefix turn-level DPO pairs."""
     with ColdSink(sink_path) as sink:
-        # Get all solve_event records
-        records = sink.records(kinds=["solve_event"], oldest_first=True)
+        records = list(sink.records(kinds=["solve_event"], oldest_first=True))
 
-    # Filter MODEL_STEP records
-    model_steps = [r for r in records if r.payload.get("directive") == "MODEL_STEP"]
-
-    # Group by prefix_sha256 for turn-level DPO
-    by_prefix: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    model_steps = list(_records(records))
+    by_run: dict[str, list[Any]] = defaultdict(list)
     for record in model_steps:
-        prefix = record.payload.get("prefix_sha256", "")
-        if prefix:
-            by_prefix[prefix].append(record)
+        run_id = getattr(record.scope, "run_id", None)
+        if run_id:
+            by_run[run_id].append(record)
 
     sft_count = 0
     dpo_count = 0
 
-    # Export SFT: verified ACCEPT episodes
+    # SFT: only steps whose attempt reached full verification (ACCEPT).
     if out_sft:
-        with open(out_sft, "w", encoding="utf-8") as f:
-            # Group by run_id (attempt boundary) for episode-level SFT
-            by_run: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for record in model_steps:
-                run_id = record.payload.get("run_id", "")
-                if run_id:
-                    by_run[run_id].append(record)
-
-            for _run_id, steps in by_run.items():
-                # Check if this run has a verified ACCEPT at the end
-                if not steps:
+        seen_sft = set()
+        with open(out_sft, "w", encoding="utf-8") as stream:
+            for run_id, steps in by_run.items():
+                if not steps or not _accepted(steps[-1].payload):
                     continue
-                last_step = steps[-1]
-                if not _is_verified_accept(last_step.payload):
-                    continue
-                # Check root_cause length constraint
-                if len(last_step.payload.get("root_cause", "")) > max_root_cause_chars:
-                    continue
-                # Build SFT messages (only assistant turns for minimal diffs)
-                sft_messages = _build_sft_messages(steps)
-                if not sft_messages:
-                    continue
-                # Filter out malformed/duplicate-read turns
-                clean_messages = []
-                for msg in sft_messages:
-                    try:
-                        content = json.loads(msg["content"])
-                        if "step_error" not in content or not content.get("step_error"):
-                            clean_messages.append(msg)
-                    except json.JSONDecodeError:
+                for record in steps:
+                    payload = record.payload
+                    if not _accepted(payload):
                         continue
-                if len(clean_messages) < 1:
-                    continue
-                episode = {"messages": clean_messages}
-                f.write(json.dumps(episode, ensure_ascii=False) + "\n")
-                sft_count += 1
+                    messages = _prompt_messages(payload)
+                    action = _action(payload, max_root_cause_chars)
+                    if messages is None or action is None:
+                        continue
+                    assistant = json.dumps(action, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                    key = (run_id, payload.get("prefix_sha256"), assistant)
+                    if key in seen_sft:
+                        continue
+                    seen_sft.add(key)
+                    example = {
+                        "messages": [*messages, {"role": "assistant", "content": assistant}],
+                        "prefix_sha256": payload.get("prefix_sha256"),
+                        "run_id": run_id,
+                    }
+                    stream.write(json.dumps(example, ensure_ascii=False) + "\n")
+                    sft_count += 1
 
-    # Export turn-level DPO: same prefix_sha256, one ACCEPT vs one rejected
+    # DPO: identical prefix hash AND identical prompt snapshot.
     if out_dpo:
-        with open(out_dpo, "w", encoding="utf-8") as f:
-            for prefix, steps in by_prefix.items():
-                if len(steps) < 2:
-                    continue
-                # Find ACCEPT and rejected steps with same prefix
-                accept_steps = [s for s in steps if _is_verified_accept(s.payload)]
-                rejected_by_stage: dict[str, list[dict[str, Any]]] = defaultdict(list)
-                for s in steps:
-                    stage = _is_rejected_step(s.payload)
-                    if stage:
-                        rejected_by_stage[stage].append(s)
+        by_prefix: dict[tuple[str, str], list[Any]] = defaultdict(list)
+        for record in model_steps:
+            payload = record.payload
+            messages_json = payload.get("messages_json")
+            if not isinstance(messages_json, str) or not messages_json:
+                continue
+            if not _prefix_matches(payload, messages_json):
+                continue
+            by_prefix[(payload["prefix_sha256"], messages_json)].append(record)
 
-                for accept in accept_steps:
-                    accept_root_cause = accept.payload.get("root_cause", "")
-                    if len(accept_root_cause) > max_root_cause_chars:
+        seen_dpo = set()
+        with open(out_dpo, "w", encoding="utf-8") as stream:
+            for (prefix, messages_json), steps in by_prefix.items():
+                accepted = [record for record in steps if _accepted(record.payload)]
+                rejected = [
+                    (record, stage)
+                    for record in steps
+                    if (stage := _rejected_stage(record.payload)) is not None
+                ]
+                if not accepted or not rejected:
+                    continue
+                messages = _prompt_messages({"messages_json": messages_json})
+                if messages is None:
+                    continue
+                for accept in accepted:
+                    chosen = _action(accept.payload, max_root_cause_chars)
+                    if chosen is None:
                         continue
-                    for stage, rejected_list in rejected_by_stage.items():
-                        for rejected in rejected_list:
-                            rejected_root_cause = rejected.payload.get("root_cause", "")
-                            if len(rejected_root_cause) > max_root_cause_chars:
-                                continue
-                            # Build prompt_messages from prefix (messages up to this turn)
-                            # The prefix is the same, so we can use either step's context
-                            prompt_messages = []
-                            # Reconstruct the conversation up to this point
-                            # We need the messages before the divergent turn
-                            # For simplicity, use the accept step's action as chosen
-                            # and rejected step's action as rejected
-                            chosen = {
-                                "root_cause": accept_root_cause,
-                                **json.loads(accept.payload.get("action_json", "{}")),
-                            }
-                            rejected_action = {
-                                "root_cause": rejected_root_cause,
-                                **json.loads(rejected.payload.get("action_json", "{}")),
-                            }
-                            dpo_record = {
-                                "prefix_sha256": prefix,
-                                "prompt_messages": prompt_messages,  # Would need full message history
-                                "chosen_action": chosen,
-                                "rejected_action": rejected_action,
-                                "rejection_stage": stage,
-                            }
-                            f.write(json.dumps(dpo_record, ensure_ascii=False) + "\n")
-                            dpo_count += 1
+                    for reject, stage in rejected:
+                        rejected_action = _action(reject.payload, max_root_cause_chars)
+                        if rejected_action is None or rejected_action == chosen:
+                            continue
+                        key = (
+                            prefix,
+                            json.dumps(chosen, sort_keys=True),
+                            json.dumps(rejected_action, sort_keys=True),
+                            stage,
+                        )
+                        if key in seen_dpo:
+                            continue
+                        seen_dpo.add(key)
+                        pair = {
+                            "prefix_sha256": prefix,
+                            "prompt_messages": messages,
+                            "chosen_action": chosen,
+                            "rejected_action": rejected_action,
+                            "rejection_stage": stage,
+                        }
+                        stream.write(json.dumps(pair, ensure_ascii=False) + "\n")
+                        dpo_count += 1
 
     return {"sft_episodes": sft_count, "dpo_pairs": dpo_count}
 

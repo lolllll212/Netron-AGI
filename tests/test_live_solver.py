@@ -569,14 +569,16 @@ def test_rolled_back_read_lines_are_pruned_from_model_context(tmp_path):
     assert result.success, result.as_dict()
     assert result.rollbacks == 1
     assert sum(o.get("tool") == "read_lines" for o in result.observations) == 2
-    # With TurnState, check the last user message of each deep call
+    # Prior-attempt feedback is a single retry context turn; later requests
+    # append only the new observation delta.
     first_deep_user = json.loads(router.dual.deep.messages[0][-1]["content"])
     assert not any(o.get("tool") == "read_lines" for o in first_deep_user["observations"])
+    errors = [o["error"] for o in first_deep_user["observations"] if "error" in o]
+    assert len(errors) == 1 and "failed full pytest verification" in errors[0]
     second_deep_user = json.loads(router.dual.deep.messages[1][-1]["content"])
     reads = [o for o in second_deep_user["observations"] if o.get("tool") == "read_lines"]
     assert len(reads) == 1
-    errors = [o["error"] for o in second_deep_user["observations"] if "error" in o]
-    assert len(errors) == 1 and "failed full pytest verification" in errors[0]
+    assert not any("error" in o for o in second_deep_user["observations"])
 
 
 def test_read_lines_window_error_is_recoverable(tmp_path):
@@ -705,12 +707,8 @@ def test_live_request_max_tokens_capped_at_4096(tmp_path):
 
 def test_decc_mode_escalates_on_attempt1_fast_capability_stall_and_trace_parity(tmp_path):
     setup_repo(tmp_path)
-    # Provide 3 fast answers: 1 for reproducer, 2 for tool steps in attempt 0
+    # Existing failing tests mean no reproducer request: two tool steps fail.
     fast_answers = [
-        {
-            "path": "tests/test_acceptance.py",
-            "content": "from pricing import total\ndef test_total():\n    assert total([2, 3]) == 5\n",
-        },  # reproducer
         "not json",  # tool step 0
         {"root_cause": "no-op step", "done": False, "actions": []},  # tool step 1
     ]
@@ -729,8 +727,7 @@ def test_decc_mode_escalates_on_attempt1_fast_capability_stall_and_trace_parity(
     )
     assert result.success, result.as_dict()
     assert result.attempts == 2 and result.rollbacks == 1
-    # With reproducer, fast is called 3 times (reproducer + 2 tool steps in attempt 0)
-    assert router.dual.fast.calls == 3 and router.dual.deep.calls == 1
+    assert router.dual.fast.calls == 2 and router.dual.deep.calls == 1
     with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
         trace = sink.trace(result.run_id)
     assert trace["totals"]["rollbacks"] == result.rollbacks == 1
@@ -801,3 +798,5 @@ def test_duplicate_read_lines_injects_step_error_and_bails_out_to_deep_in_decc(t
     with ColdSink(tmp_path / ".netron/sink.sqlite3") as sink:
         trace = sink.trace(result.run_id)
     assert trace["totals"]["rollbacks"] == result.rollbacks == 1
+    stages = [e["rejection_stage"] for e in trace["events"] if e["directive"] == "MODEL_STEP"]
+    assert "duplicate_read" in stages

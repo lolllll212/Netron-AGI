@@ -8,11 +8,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import Settings
-from ..llm.client import LLMError, extract_json
+from ..llm.client import LLMError, LLMHTTPError, extract_json
 from .accounting import BudgetError
 
 TOOL_NAMES = frozenset({"read_lines", "search_repo", "apply_hunk", "run_verification"})
 MAX_REQUEST_TOKENS = 4096
+MAX_ROOT_CAUSE_CHARS = 800
 _MAX_TOOL_CALL_CHARS = 16000
 _TOOL_CALL = re.compile(r"\s*<tool_call>(.*?)</tool_call>\s*", re.DOTALL)
 _TOOL_NAME = re.compile(r"\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*")
@@ -23,7 +24,7 @@ _INTEGER_ARGUMENTS = frozenset({"start", "end"})
 TOOL_ACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "root_cause": {"type": "string", "maxLength": 800},
+        "root_cause": {"type": "string", "maxLength": MAX_ROOT_CAUSE_CHARS},
         "actions": {
             "type": "array",
             "maxItems": 1,
@@ -110,6 +111,10 @@ class _ReproducerParseError(ValueError):
         super().__init__(f"malformed reproducer response: {detail}; reply preview: {preview}")
 
 
+class _SchemaRejected(LLMError):
+    """Provider rejected response_format json_schema with HTTP 400/422."""
+
+
 def _concise(value, limit):
     return " ".join(str(value).split())[:limit]
 
@@ -152,7 +157,7 @@ def _parse_tool_call(text):
 
 def _canonical_messages(messages: list[dict[str, Any]]) -> str:
     """Canonical JSON for prefix hashing (sort_keys, no whitespace)."""
-    return json.dumps(messages, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return json.dumps(messages, sort_keys=True, separators=(",", ":"))
 
 
 def _prefix_sha256(messages: list[dict[str, Any]]) -> str:
@@ -172,11 +177,19 @@ class TurnState:
     def prefix_hash(self) -> str:
         return _prefix_sha256(self.messages)
 
+    def _check_frozen(self) -> None:
+        if self.messages[0]["content"] != self.system_frozen:
+            raise ValueError("system message is immutable")
+        if self.messages[1]["content"] != self.user_frozen:
+            raise ValueError("task/manifest message is immutable")
+
     def append_assistant(self, content: str) -> None:
+        self._check_frozen()
         self.messages.append({"role": "assistant", "content": content})
         self.step += 1
 
     def append_user(self, content: str) -> None:
+        self._check_frozen()
         self.messages.append({"role": "user", "content": content})
         self.step += 1
 
@@ -218,168 +231,215 @@ class LiveAdapter:
             user_frozen=user_content,
         )
 
-    def _request_once_structured(
-        self, client, turn_state: TurnState, max_tokens: int, reproducer: bool
-    ) -> tuple[dict[str, Any], int, str]:
-        """Request with structured output (response_format json_schema)."""
-        prefix_hash = turn_state.prefix_hash()
-        schema = REPRODUCER_SCHEMA if reproducer else TOOL_ACTION_SCHEMA
-        # Cap max_tokens for this single reply
-        maximum = min(
-            self.accounting.reserve(client.model, turn_state.messages, max_tokens),
-            MAX_REQUEST_TOKENS,
-        )
-        try:
-            reply = client.chat(
-                turn_state.messages,
-                max_tokens=maximum,
-                json_schema=schema,
-            )
-        except (LLMError, ValueError, TypeError) as exc:
-            self.accounting.known = False
-            raise BudgetError("transport failure: provider usage unknown; stopping") from exc
-        # Charge before parsing so invalid JSON/tool calls cannot evade budgets.
-        tokens_before = self.accounting.tokens
-        self.accounting.record(client.model, reply.usage)
-        tokens = self.accounting.tokens - tokens_before
-        if reproducer:
-            self.reproducer_steps.append(
-                {"tier": "fast" if client is self.dual.fast else "deep", "tokens": tokens}
-            )
-        if reply.model != client.model:
-            self.accounting.known = False
-            raise BudgetError("provider model does not match explicitly priced requested model")
-        if not isinstance(reply.text, str):
-            raise ValueError("completion content must be text")
-        # Parse the structured JSON response
-        try:
-            data = json.loads(reply.text)
-        except json.JSONDecodeError as exc:
-            # Provider may return malformed JSON despite schema; treat as parse error
-            raise ValueError(f"structured response not valid JSON: {exc}") from exc
-        return data, tokens, prefix_hash
+    def _mark_reproducer_stage(self, stage: str) -> None:
+        if self.reproducer_steps and self.reproducer_steps[-1].get("rejection_stage") == "pending":
+            self.reproducer_steps[-1]["rejection_stage"] = stage
 
-    def _request_once_fallback(
-        self, client, turn_state: TurnState, max_tokens: int, reproducer: bool
-    ) -> tuple[dict[str, Any], int, str]:
-        """Fallback request without response_format (existing parser)."""
+    def _chat_once(
+        self,
+        client,
+        turn_state: TurnState,
+        max_tokens: int,
+        reproducer: bool,
+        *,
+        structured: bool,
+    ) -> dict[str, Any]:
+        """One provider request. Never retries and never mutates the message prefix."""
         prefix_hash = turn_state.prefix_hash()
+        messages_json = _canonical_messages(turn_state.messages)
         maximum = min(
             self.accounting.reserve(client.model, turn_state.messages, max_tokens),
             MAX_REQUEST_TOKENS,
         )
+        kwargs: dict[str, Any] = {"max_tokens": maximum}
+        if structured:
+            kwargs["json_schema"] = REPRODUCER_SCHEMA if reproducer else TOOL_ACTION_SCHEMA
         try:
-            reply = client.chat(turn_state.messages, max_tokens=maximum)
+            reply = client.chat(turn_state.messages, **kwargs)
+        except LLMHTTPError as exc:
+            if structured and exc.status in (400, 422):
+                # The provider rejected the schema, not the generation. This is
+                # the only condition that permits one non-structured retry.
+                raise _SchemaRejected(str(exc)) from exc
+            self.accounting.known = False
+            raise BudgetError("transport failure: provider usage unknown; stopping") from exc
         except (LLMError, ValueError, TypeError) as exc:
             self.accounting.known = False
             raise BudgetError("transport failure: provider usage unknown; stopping") from exc
         tokens_before = self.accounting.tokens
         self.accounting.record(client.model, reply.usage)
         tokens = self.accounting.tokens - tokens_before
-        if reproducer:
-            self.reproducer_steps.append(
-                {"tier": "fast" if client is self.dual.fast else "deep", "tokens": tokens}
-            )
         if reply.model != client.model:
             self.accounting.known = False
             raise BudgetError("provider model does not match explicitly priced requested model")
         if not isinstance(reply.text, str):
             raise ValueError("completion content must be text")
-        if reproducer and "<tool_call>" in reply.text:
-            raise ValueError("XML <tool_call> blocks are not allowed for reproducer JSON")
-        try:
-            message = (reply.raw.get("choices") or [{}])[0].get("message", {})
-            calls = message.get("tool_calls")
-            if calls and not reproducer:
-                if len(calls) != 1:
-                    raise ValueError("one tool call required")
-                fn = calls[0]["function"]
-                data = {"actions": [{"tool": fn["name"], "arguments": json.loads(fn["arguments"])}]}
-            else:
-                if "<tool_call>" in reply.text:
-                    data = _parse_tool_call(reply.text)
-                else:
-                    data = extract_json(reply.text)
-        except (LLMError, ValueError, KeyError, IndexError, TypeError) as exc:
-            if reproducer:
-                detail = _concise(exc, 200) or type(exc).__name__
-                preview = str(reply.text)[:160]
-                raise _ReproducerParseError(detail, preview) from exc
-            detail = _concise(exc, 200)
-            message = "malformed model tool/JSON response"
-            if detail:
-                message += f": {detail}"
-            data = {"tokens": tokens, "actions": [], "step_error": message}
-        if not isinstance(data, dict):
-            if reproducer:
-                raise ValueError("JSON object required")
-            data = {"tokens": tokens, "actions": [], "step_error": "response not a JSON object"}
-        return data, tokens, prefix_hash
+        if reproducer:
+            self.reproducer_steps.append(
+                {
+                    "tier": "fast" if client is self.dual.fast else "deep",
+                    "tokens": tokens,
+                    "usage": dict(reply.usage),
+                    "model": client.model,
+                    "messages_json": messages_json,
+                    "prefix_sha256": prefix_hash,
+                    "rejection_stage": "pending",
+                }
+            )
+        return {
+            "reply": reply,
+            "tokens": tokens,
+            "prefix_sha256": prefix_hash,
+            "messages_json": messages_json,
+            "usage": dict(reply.usage),
+            "model": client.model,
+            "structured": structured,
+        }
 
     def _request_with_fallback(
         self, client, turn_state: TurnState, max_tokens: int, reproducer: bool
-    ) -> tuple[dict[str, Any], int, str]:
-        """Try structured output first; on any parsing failure, retry once without response_format."""
+    ) -> dict[str, Any]:
+        """Try structured output first; fall back only on HTTP 400/422 schema rejection."""
         if self.settings.structured_output:
             try:
-                return self._request_once_structured(client, turn_state, max_tokens, reproducer)
-            except (LLMError, ValueError, json.JSONDecodeError):
-                # Any parsing/validation failure falls back to legacy parser
+                return self._chat_once(client, turn_state, max_tokens, reproducer, structured=True)
+            except _SchemaRejected:
                 pass
-        # Fallback path
-        return self._request_once_fallback(client, turn_state, max_tokens, reproducer)
+        return self._chat_once(client, turn_state, max_tokens, reproducer, structured=False)
 
-    def _process_tool_response(self, data: dict[str, Any], tokens: int, reproducer: bool) -> dict[str, Any]:
-        """Validate and normalize response data."""
+    def _parse_reply(self, reply, reproducer: bool) -> dict[str, Any]:
+        text = reply.text
+        calls = None
+        try:
+            message = (reply.raw.get("choices") or [{}])[0].get("message", {})
+            calls = message.get("tool_calls")
+        except (AttributeError, IndexError, TypeError):
+            calls = None
+        if calls:
+            if reproducer:
+                raise ValueError("tool calls are not allowed for reproducer JSON")
+            if len(calls) != 1:
+                raise ValueError("one tool call required")
+            function = calls[0]["function"]
+            arguments = function.get("arguments", "{}")
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments)
+            if not isinstance(arguments, dict):
+                raise ValueError("tool arguments must be an object")
+            data = {"actions": [{"tool": function.get("name"), "arguments": arguments}]}
+        elif "<tool_call>" in text:
+            if reproducer:
+                raise ValueError("XML <tool_call> blocks are not allowed for reproducer JSON")
+            data = _parse_tool_call(text)
+        else:
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                try:
+                    data = extract_json(text)
+                except LLMError as exc:
+                    raise ValueError(str(exc)) from exc
+        if not isinstance(data, dict):
+            raise ValueError("response not a JSON object")
         if reproducer:
             if not isinstance(data.get("path"), str) or not isinstance(data.get("content"), str):
                 raise ValueError("invalid reproducer")
             return data
+        return self._normalize_tool_response(data)
+
+    def _normalize_tool_response(self, data: dict[str, Any]) -> dict[str, Any]:
+        root_cause = data.get("root_cause", "")
+        if root_cause is None:
+            root_cause = ""
+        if not isinstance(root_cause, str):
+            raise ValueError("root_cause must be text")
+        root_cause = root_cause[: min(MAX_ROOT_CAUSE_CHARS, self.settings.max_root_cause_chars)]
         actions = data.get("actions", [])
-        if (
-            not isinstance(actions, list)
-            or len(actions) > 1
-            or any(
-                not isinstance(a, dict)
-                or not isinstance(a.get("arguments", {}), dict)
-                or a.get("tool") not in TOOL_NAMES
-                for a in actions
-            )
-        ):
+        if not isinstance(actions, list) or len(actions) > 1:
             raise ValueError("malformed tool actions")
-        data["tokens"] = tokens
-        return data
+        normalized = []
+        for action in actions:
+            if not isinstance(action, dict):
+                raise ValueError("malformed tool action")
+            tool = action.get("tool")
+            if tool not in TOOL_NAMES:
+                raise ValueError(f"tool not allowed: {tool}")
+            arguments = action.get("arguments", {})
+            if not isinstance(arguments, dict):
+                raise ValueError("tool arguments must be an object")
+            normalized.append({"tool": tool, "arguments": dict(arguments)})
+        done = data.get("done", False)
+        if not isinstance(done, bool):
+            raise ValueError("done must be a boolean")
+        return {"root_cause": root_cause, "actions": normalized, "done": done}
 
     def _request_once(
         self, client, turn_state: TurnState, max_tokens: int, reproducer: bool
-    ) -> tuple[dict[str, Any], str]:
-        data, tokens, prefix_hash = self._request_with_fallback(client, turn_state, max_tokens, reproducer)
-        # Append assistant message to turn state for prefix continuity
-        turn_state.append_assistant(json.dumps(data, sort_keys=True, separators=(",", ":")))
-        return self._process_tool_response(data, tokens, reproducer), prefix_hash
+    ) -> dict[str, Any]:
+        meta = self._request_with_fallback(client, turn_state, max_tokens, reproducer)
+        raw_text = meta["reply"].text
+        try:
+            data = self._parse_reply(meta["reply"], reproducer)
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+            detail = _concise(exc, 200) or type(exc).__name__
+            preview = str(raw_text)[:160]
+            turn_state.append_assistant(str(raw_text)[:_MAX_TOOL_CALL_CHARS])
+            if reproducer:
+                self._mark_reproducer_stage("format_error")
+                raise _ReproducerParseError(detail, preview) from exc
+            data = {
+                "root_cause": "",
+                "actions": [],
+                "done": False,
+                "step_error": f"malformed model tool/JSON response: {detail}",
+            }
+        else:
+            assistant_content = str(raw_text).strip() or json.dumps(
+                data, sort_keys=True, separators=(",", ":")
+            )
+            turn_state.append_assistant(assistant_content[:_MAX_TOOL_CALL_CHARS])
+            if reproducer:
+                self._mark_reproducer_stage("ACCEPT")
+        if reproducer:
+            return {
+                "path": data["path"],
+                "content": data["content"],
+                "tokens": meta["tokens"],
+                "prefix_sha256": meta["prefix_sha256"],
+                "messages_json": meta["messages_json"],
+                "usage": meta["usage"],
+                "model": meta["model"],
+            }
+        return {
+            "root_cause": data.get("root_cause", ""),
+            "actions": data.get("actions", []),
+            "done": data.get("done", False),
+            "step_error": data.get("step_error"),
+            "tokens": meta["tokens"],
+            "prefix_sha256": meta["prefix_sha256"],
+            "messages_json": meta["messages_json"],
+            "usage": meta["usage"],
+            "model": meta["model"],
+        }
 
     def request(self, context, max_tokens, reproducer=False, rejection=None):
         """Entry point for reproducer synthesis (uses fresh TurnState each call)."""
         turn_state = self._build_initial_messages(context, reproducer)
         if not reproducer:
             client = getattr(self.dual, self.tier)
-            data, prefix_hash = self._request_once(client, turn_state, max_tokens, False)
-            return {"prefix_sha256": prefix_hash, **data}
+            return self._request_once(client, turn_state, max_tokens, False)
         if rejection:
             # One-shot deep retry after the fast tier was rejected on policy.
             feedback = _REPRODUCER_REJECTION_FEEDBACK.format(reason=rejection)
             turn_state.append_user(feedback)
-            data, prefix_hash = self._request_once(self.dual.deep, turn_state, max_tokens, True)
-            return {"prefix_sha256": prefix_hash, **data}
+            return self._request_once(self.dual.deep, turn_state, max_tokens, True)
         try:
-            data, prefix_hash = self._request_once(self.dual.fast, turn_state, max_tokens, True)
-            return {"prefix_sha256": prefix_hash, **data}
+            return self._request_once(self.dual.fast, turn_state, max_tokens, True)
         except _ReproducerParseError as fast_error:
             feedback = _REPRODUCER_FEEDBACK.format(detail=fast_error.detail, preview=fast_error.preview)
             turn_state.append_user(feedback)
             try:
-                data, prefix_hash = self._request_once(self.dual.deep, turn_state, max_tokens, True)
-                return {"prefix_sha256": prefix_hash, **data}
+                return self._request_once(self.dual.deep, turn_state, max_tokens, True)
             except _ReproducerParseError as deep_error:
                 raise _ReproducerParseError(
                     f"deep fallback also malformed: {deep_error.detail}; "
@@ -393,14 +453,12 @@ class LiveAdapter:
         # Build fresh TurnState for backward compatibility (each call independent)
         turn_state = self._build_initial_messages(context, False)
         client = getattr(self.dual, self.tier)
-        data, prefix_hash = self._request_once(client, turn_state, max_tokens, False)
-        return {"prefix_sha256": prefix_hash, **data}
+        return self._request_once(client, turn_state, max_tokens, False)
 
     def request_with_turn_state(self, turn_state, max_tokens):
         """Public API for solver to use persistent TurnState across steps."""
         client = getattr(self.dual, self.tier)
-        data, prefix_hash = self._request_once(client, turn_state, max_tokens, False)
-        return {"prefix_sha256": prefix_hash, **data}
+        return self._request_once(client, turn_state, max_tokens, False)
 
     def synthesize_reproducer(self, context, max_tokens, rejection=None):
         return self.request(context, max_tokens, reproducer=True, rejection=rejection)

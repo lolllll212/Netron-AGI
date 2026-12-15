@@ -16,6 +16,7 @@ from .pacing import RequestPacer, retry_after
 
 __all__ = [
     "LLMError",
+    "LLMHTTPError",
     "LLMReply",
     "LLMUnavailable",
     "OpenAICompatibleClient",
@@ -25,6 +26,14 @@ __all__ = [
 
 class LLMError(RuntimeError):
     """Transport or protocol failure."""
+
+
+class LLMHTTPError(LLMError):
+    """Non-retryable HTTP status returned by the provider."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = int(status)
 
 
 class LLMUnavailable(LLMError):
@@ -202,7 +211,7 @@ class OpenAICompatibleClient:
                 break
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "backslashreplace")[:800]
-                last_error = LLMError(f"{self.endpoint} returned HTTP {exc.code}: {detail}")
+                last_error = LLMHTTPError(f"{self.endpoint} returned HTTP {exc.code}: {detail}", exc.code)
                 self.uncertain_usage_attempts += int(exc.code != 429)
                 delay = retry_after(exc.headers.get("Retry-After") if exc.headers else None)
                 if exc.code == 429 and attempt < self.max_retries:
