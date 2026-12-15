@@ -15,6 +15,9 @@ serialized fallback and spends no escrow until the proof lands (pillar 2).
 
 from __future__ import annotations
 
+import math
+import shutil
+import tempfile
 from dataclasses import replace
 from typing import Any, cast
 
@@ -26,6 +29,24 @@ from early_agi.gauge.ir import Instruction
 from early_agi.gauge.results import GaugeRaceOutcome
 
 __all__ = ["_RaceOps"]
+
+
+def _positive_int(value: Any, name: str) -> tuple[int | None, str | None]:
+    """Runtime re-validation of an escrow integer bound (defense in depth).
+
+    The checker rejects unsafe literals statically, but dynamically evaluated
+    expressions and deserialized IR must not be able to smuggle in fractional,
+    boolean, negative, or non-numeric bounds.
+    """
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None, f"escrow {name} must be a positive integer"
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return None, f"escrow {name} must be a positive integer"
+    number = int(value)
+    if number < 1:
+        return None, f"escrow {name} must be a positive integer"
+    return number, None
 
 
 class _RaceOps(_FailPathOps):
@@ -76,25 +97,37 @@ class _RaceOps(_FailPathOps):
             serialized=config.serialized or serialized,
             verify_candidates=config.verify_candidates or bool(escrow),
         )
+        # The parent owns the sandbox root and registers every expected child
+        # worktree/copy up front, so the on_fail finalizer chain can always
+        # drop leftovers even if a worker dies before its own finally runs.
+        sandbox_parent = tempfile.mkdtemp(prefix="early-agi-gauge-race-")
+        self._register_child_sandboxes(sandbox_parent, run_id, branches)
         try:
-            result = run_branch_race(
-                source_root=self.vm.root,
-                config=race_config,
-                sink=self.vm.sink,
-                sink_path=str(self.vm.sink.db_path),
-                run_id=run_id,
-                parent_hash=parent_hash,
-                trigger=trigger,
-                branches=branches,
-                gates=real_gates or gates,
-                # Escrowed winners become COMMITTED only after commit_iff
-                # validates their certificate through early_agi.verify.
-                commit_winner=not escrow,
-            )
-        except Exception as exc:
-            if escrow:
-                return self._race_failure(args, f"race execution failed: {type(exc).__name__}: {exc}")
-            raise
+            try:
+                result = run_branch_race(
+                    source_root=self.vm.root,
+                    config=race_config,
+                    sink=self.vm.sink,
+                    sink_path=str(self.vm.sink.db_path),
+                    run_id=run_id,
+                    parent_hash=parent_hash,
+                    trigger=trigger,
+                    branches=branches,
+                    gates=real_gates or gates,
+                    sandbox_parent=sandbox_parent,
+                    # Escrowed winners become COMMITTED only after commit_iff
+                    # validates their certificate through early_agi.verify.
+                    commit_winner=not escrow,
+                )
+            except Exception as exc:
+                if escrow:
+                    return self._race_failure(args, f"race execution failed: {type(exc).__name__}: {exc}")
+                raise
+        finally:
+            # Workers clean their own sandboxes; sweep any leftovers here too
+            # and release the parent directory before control returns.
+            self._drop_child_sandboxes()
+            shutil.rmtree(sandbox_parent, ignore_errors=True)
         detail = result.as_dict()
         if verification_ops:
             detail["verification_ops"] = list(verification_ops)
@@ -144,6 +177,24 @@ class _RaceOps(_FailPathOps):
 
     # -- escrow internals ---------------------------------------------------
 
+    def _register_child_sandboxes(self, parent: str, run_id: str, branches: tuple[str, ...]) -> None:
+        """Register expected child worktrees so the fail path can always drop them."""
+
+        from early_agi.core.race_parts.sandbox import sandbox_destination
+
+        sandboxes = getattr(self.execution, "child_sandboxes", None)
+        if not isinstance(sandboxes, list):
+            return
+        source = str(self.vm.root)
+        for branch in branches:
+            sandboxes.append(
+                {
+                    "source": source,
+                    "destination": str(sandbox_destination(parent, run_id, branch)),
+                    "mode": "auto",
+                }
+            )
+
     def _escrow_guard(
         self,
         escrow: dict[str, Any],
@@ -168,14 +219,24 @@ class _RaceOps(_FailPathOps):
             return "escrowed child spawn requires explicit max_depth"
         if min_tokens is None:
             return "escrowed child spawn requires explicit min_tokens > 0"
-        try:
-            depth = int(max_depth)
-            token_floor = int(min_tokens)
-        except (TypeError, ValueError) as exc:
-            return f"invalid escrow bounds: {exc}"
-        if depth < 1 or token_floor <= 0:
-            return "escrow max_depth and min_tokens must be positive"
-        cap = min(depth, MAX_SPAWN_DEPTH)
+        if share is not None:
+            if isinstance(share, bool) or not isinstance(share, (int, float)):
+                return "escrow share must be a number in (0, 1]"
+            share = float(share)
+            if not math.isfinite(share) or not 0.0 < share <= 1.0:
+                return "escrow share must be a number in (0, 1]"
+        depth, depth_error = _positive_int(max_depth, "max_depth")
+        if depth_error is not None:
+            return depth_error
+        token_floor, floor_error = _positive_int(min_tokens, "min_tokens")
+        if floor_error is not None:
+            return floor_error
+        assert depth is not None and token_floor is not None
+        # Re-validate the hard cap at runtime instead of clamping: a forged or
+        # dynamically computed max_depth above the cap is refused outright.
+        if depth > MAX_SPAWN_DEPTH:
+            return f"escrow max_depth {depth} exceeds hard spawn-depth cap {MAX_SPAWN_DEPTH}"
+        cap = depth
         if self.execution.spawn_depth >= cap:
             return (
                 f"spawn depth {self.execution.spawn_depth} exceeds escrow cap {cap} "
@@ -206,7 +267,7 @@ class _RaceOps(_FailPathOps):
             "fallback": "serialized" if verification_ops else None,
         }
         serialized = bool(verification_ops)
-        partition_paths = tuple(config.partition_paths)
+        partition_paths = tuple(getattr(config, "partition_paths", ()) or ())
         if verification_ops and partition_paths:
             from itertools import combinations
 
@@ -224,7 +285,7 @@ class _RaceOps(_FailPathOps):
                 for left, right in combinations(groups, 2):
                     verdict = verify_disjoint_footprints(
                         (left, right),
-                        boundary_symbols=config.read_only_paths,
+                        boundary_symbols=tuple(getattr(config, "read_only_paths", ()) or ()),
                     )
                     verdicts.append(verdict.as_dict())
                 serialized = any(verdict["serialized"] for verdict in verdicts)
@@ -244,8 +305,8 @@ class _RaceOps(_FailPathOps):
         self.execution.plasticity["race_serialized"] = serialized
         total = budget * max(1, branch_count)
         tool_total = tool_cap * max(1, branch_count)
-        reserved = int(float(share) * total) if share is not None else 0
-        tool_reserved = float(share) * tool_total if share is not None else 0.0
+        reserved = int(share * total) if share is not None else 0
+        tool_reserved = share * tool_total if share is not None else 0.0
         reserve = getattr(governor, "reserve_escrow", None)
         if callable(reserve):
             try:
@@ -290,7 +351,7 @@ class _RaceOps(_FailPathOps):
             "spent": spent,
             "tool_spent": float(tool_spent),
             "governor_settled": True,
-            "governor": governor_outcome,
+            "governor": governor_outcome if governor_outcome is not None else escrow_state.get("governor"),
             "depth_released": True,
             "status": "spent",
         }

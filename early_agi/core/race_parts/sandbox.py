@@ -43,10 +43,16 @@ def _clean_git_source(root: Path) -> bool:
     return not status.stdout.strip()
 
 
+def sandbox_destination(parent: str | Path, run_id: str, branch_id: str) -> Path:
+    """Deterministic child sandbox path for one branch of a race."""
+
+    return Path(parent) / f"{_safe_name(run_id)}-{_safe_name(branch_id)}"
+
+
 def _materialise_sandbox(spec: BranchSpec) -> tuple[Path, str]:
     parent = Path(spec.sandbox_parent)
     parent.mkdir(parents=True, exist_ok=True)
-    dest = parent / f"{_safe_name(spec.run_id)}-{_safe_name(spec.branch_id)}"
+    dest = sandbox_destination(parent, spec.run_id, spec.branch_id)
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
     source = Path(spec.source_root)

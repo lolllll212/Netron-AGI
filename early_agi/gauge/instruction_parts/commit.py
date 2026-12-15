@@ -10,6 +10,7 @@ REFUTED, malformed, or untrusted certificates run ``on_fail`` and then raise
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from early_agi.gauge import ast as g
@@ -62,6 +63,13 @@ class _FailPathOps:
                 source, destination, mode = item
             if destination is None:
                 continue
+            destination_path = Path(destination)
+            if not destination_path.exists():
+                continue  # worker already released it
+            if mode in {"auto", ""}:
+                # A git worktree checkout carries a .git file/dir; temp copies
+                # exclude .git entirely.
+                mode = "git_worktree" if (destination_path / ".git").exists() else "temp_copy"
             try:
                 cleanup(source, destination, mode)
                 dropped += 1
@@ -130,10 +138,13 @@ class _FailPathOps:
             detail["worktree_errors"] = cleanup_errors
 
         # 3. Return unspent token/tool escrow to the parent governor.  Settlement
-        # is idempotent: a race already settled by the winner path is not charged
-        # a second time when its certificate is subsequently refused.
+        # is one-shot: `governor_settled` is flipped after the first release so
+        # an inner failure bubbling through the fail path again (for example a
+        # failed race followed by commit_iff on the missing winner) cannot
+        # double-charge the parent or release spawn depth twice.
         escrow_state = self.execution.plasticity.get("race_escrow")
         if isinstance(escrow_state, dict):
+            already_settled = bool(escrow_state.get("governor_settled"))
             reserved = int(escrow_state.get("reserved", 0))
             spent = int(escrow_state.get("spent", 0))
             tool_reserved = float(escrow_state.get("tool_reserved", 0.0))
@@ -142,8 +153,9 @@ class _FailPathOps:
             tool_reclaimed = max(0.0, tool_reserved - tool_spent)
             governor = getattr(self.vm.kernel, "governor", None)
             reclaim = getattr(governor, "reclaim_escrow", None)
-            governor_outcome = None
-            if callable(reclaim) and not escrow_state.get("governor_settled"):
+            governor_outcome = escrow_state.get("governor")
+            settle_ok = already_settled
+            if callable(reclaim) and not already_settled:
                 try:
                     governor_outcome = dict(
                         reclaim(
@@ -153,21 +165,26 @@ class _FailPathOps:
                             spent_tool_cost=tool_spent,
                         )
                     )
+                    settle_ok = True
                 except Exception as exc:
                     governor_outcome = {"error": f"{type(exc).__name__}: {exc}"}
+            elif not callable(reclaim):
+                settle_ok = True
             if not escrow_state.get("depth_released") and hasattr(self.execution, "spawn_depth"):
                 self.execution.spawn_depth = max(0, int(self.execution.spawn_depth) - 1)
             escrow_state = {
                 **escrow_state,
                 "reclaimed": reclaimed,
                 "tool_reclaimed": tool_reclaimed,
-                "governor": governor_outcome or escrow_state.get("governor"),
+                "governor": governor_outcome,
+                "governor_settled": settle_ok,
                 "depth_released": True,
                 "status": "reclaimed",
             }
             self.execution.plasticity["race_escrow"] = escrow_state
             detail["escrow_reclaimed"] = reclaimed
             detail["tool_escrow_reclaimed"] = tool_reclaimed
+            detail["escrow_already_settled"] = already_settled
 
         # 4. Append the failure and prune uncommitted leases.  The append-only
         # WAL is deliberately never rolled back.

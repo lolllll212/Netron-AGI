@@ -197,6 +197,7 @@ def _race_runner(*, budget: int, spawn_depth: int = 0):
         cost=SimpleNamespace(discarded_tokens=0, pruned_branches=0),
         run_index=1,
         traps=[],
+        child_sandboxes=[],
         evaluation_context=lambda: None,
     )
     sink = SimpleNamespace(db_path=":memory:", put=lambda *a, **k: "sink-digest")
@@ -401,3 +402,216 @@ def test_vm_runs_escrowed_race_and_commit_gate_refuses_without_cert(tmp_path):
         }
         assert result.plasticity["fail_path"]["status"] == "UNKNOWN"
         assert result.plasticity["fail_path"]["sink_digest"]
+
+
+# -- runtime defense-in-depth: bounds are re-validated at the opcode --------
+
+
+def _runtime_escrow(**overrides):
+    escrow = {
+        "share": g.LiteralExpr(0.5, _SPAN()),
+        "max_depth": g.LiteralExpr(2, _SPAN()),
+        "min_tokens": g.LiteralExpr(10, _SPAN()),
+    }
+    for key, value in overrides.items():
+        escrow[key] = (
+            value if not isinstance(value, (int, float, str, bool)) else g.LiteralExpr(value, _SPAN())
+        )
+    return escrow
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "fragment"),
+    [
+        ("share", 0, "share must be a number in (0, 1]"),
+        ("share", -0.2, "share must be a number in (0, 1]"),
+        ("share", 1.5, "share must be a number in (0, 1]"),
+        ("share", float("nan"), "share must be a number in (0, 1]"),
+        ("share", float("inf"), "share must be a number in (0, 1]"),
+        ("share", "0.4", "share must be a number in (0, 1]"),
+        ("share", True, "share must be a number in (0, 1]"),
+        ("max_depth", 3, "hard spawn-depth cap"),
+        ("max_depth", 2.5, "positive integer"),
+        ("max_depth", 0, "positive integer"),
+        ("max_depth", True, "positive integer"),
+        ("max_depth", "2", "positive integer"),
+        ("min_tokens", 0, "positive integer"),
+        ("min_tokens", -1, "positive integer"),
+        ("min_tokens", 1.5, "positive integer"),
+        ("min_tokens", True, "positive integer"),
+        ("min_tokens", "2000", "positive integer"),
+    ],
+)
+def test_runtime_escrow_guard_revalidates_bounds(field, value, fragment):
+    runner, execution = _race_runner(budget=4096)
+    config = SimpleNamespace(max_tokens_per_branch=4096, partition_paths=(), read_only_paths=())
+    reason = runner._escrow_guard(_runtime_escrow(**{field: value}), config, 2, ())
+    assert reason is not None
+    assert fragment in reason
+    assert "race_escrow" not in execution.plasticity
+    assert execution.spawn_depth == 0
+
+
+def test_runtime_escrow_guard_revalidates_dynamic_values():
+    runner, execution = _race_runner(budget=4096)
+    dynamic = {"dyn_share": 2.0, "dyn_depth": 3.0, "dyn_floor": 10}
+    execution.evaluation_context = lambda: SimpleNamespace(lookup=dynamic.__getitem__)
+    escrow = {
+        "share": g.IdentExpr("dyn_share", _SPAN()),
+        "max_depth": g.IdentExpr("dyn_depth", _SPAN()),
+        "min_tokens": g.IdentExpr("dyn_floor", _SPAN()),
+    }
+    config = SimpleNamespace(max_tokens_per_branch=4096, partition_paths=(), read_only_paths=())
+    reason = runner._escrow_guard(escrow, config, 2, ())
+    assert reason is not None
+    assert "share must be a number in (0, 1]" in reason
+    dynamic["dyn_share"] = 0.5
+    reason = runner._escrow_guard(escrow, config, 2, ())
+    assert reason is not None
+    assert "hard spawn-depth cap" in reason
+
+
+def test_runtime_escrow_guard_accepts_valid_dynamic_values():
+    runner, execution = _race_runner(budget=4096)
+    dynamic = {"dyn_share": 0.25, "dyn_depth": 2, "dyn_floor": 10}
+    execution.evaluation_context = lambda: SimpleNamespace(lookup=dynamic.__getitem__)
+    escrow = {
+        "share": g.IdentExpr("dyn_share", _SPAN()),
+        "max_depth": g.IdentExpr("dyn_depth", _SPAN()),
+        "min_tokens": g.IdentExpr("dyn_floor", _SPAN()),
+    }
+    config = SimpleNamespace(max_tokens_per_branch=4096, partition_paths=(), read_only_paths=())
+    assert runner._escrow_guard(escrow, config, 2, ()) is None
+    state = execution.plasticity["race_escrow"]
+    assert state["share"] == 0.25
+    assert state["reserved"] == int(0.25 * 4096 * 2)
+    assert execution.spawn_depth == 1
+
+
+def test_race_failure_drops_registered_child_worktrees(tmp_path, monkeypatch):
+    import early_agi.gauge.instruction_parts.race as race_module
+    from early_agi.core.race_parts.sandbox import sandbox_destination
+
+    fixture = builtin_fixtures()[0]
+    config = RaceConfig(
+        fixture=RaceFixtureSpec.from_fixture(fixture),
+        branches=("branch_a", "branch_b"),
+        executor="thread",
+        mera_path=":memory:",
+    )
+    runner, execution = _race_runner(budget=config.max_tokens_per_branch)
+    execution.child_sandboxes = []
+    runner.vm.root = tmp_path
+    runner.vm.race_config = config
+    runner.vm.sink = SimpleNamespace(db_path=":memory:", put=lambda *a, **k: "failure-digest")
+    runner.vm.result = SimpleNamespace(plasticity={}, races=[])
+    leaks = []
+
+    def fake_race(**kwargs):
+        parent = kwargs["sandbox_parent"]
+        for branch in kwargs["branches"]:
+            destination = sandbox_destination(parent, kwargs["run_id"], branch)
+            destination.mkdir(parents=True)
+            (destination / "stale.txt").write_text("leaked", encoding="utf-8")
+            leaks.append(destination)
+        raise RuntimeError("worker crashed")
+
+    monkeypatch.setattr(race_module, "run_branch_race", fake_race)
+    args = {
+        "branches": ("branch_a", "branch_b"),
+        "gates": ("syntax_valid", "verify_disjoint_footprints"),
+        "winner": "winner",
+        "escrow": _runtime_escrow(share=0.4),
+        "fail_body": (),
+    }
+    detail = runner._op_race_branches(args, Instruction("RACE_BRANCHES"))
+    assert detail["fail"] is True
+    assert "worker crashed" in detail["reason"]
+    assert detail["worktrees_dropped"] == 2
+    assert len(leaks) == 2
+    assert all(not leak.exists() for leak in leaks)
+    assert not leaks[0].parent.exists()  # Gauge-owned sandbox root removed
+    assert execution.child_sandboxes == []
+    assert execution.spawn_depth == 0  # released exactly once by the fail path
+
+
+def test_fail_path_escrow_settlement_is_idempotent():
+    reclaims: list[dict] = []
+
+    def reclaim(**kwargs):
+        reclaims.append(kwargs)
+        return {
+            "tokens": max(0, kwargs["reserved_tokens"] - kwargs["spent_tokens"]),
+            "tool_cost": max(0.0, kwargs["reserved_tool_cost"] - kwargs["spent_tool_cost"]),
+            "status": "reclaimed",
+        }
+
+    runner, execution = _commit_runner(
+        cert=None,
+        escrow_state={
+            "reserved": 100,
+            "spent": 25,
+            "tool_reserved": 10.0,
+            "tool_spent": 4.0,
+            "governor_settled": False,
+        },
+    )
+    execution.spawn_depth = 1
+    runner.vm.kernel = SimpleNamespace(governor=SimpleNamespace(reclaim_escrow=reclaim), last_hash="parent")
+    first = runner._run_fail_path({}, reason="first failure")
+    second = runner._run_fail_path({}, reason="second failure")
+    assert len(reclaims) == 1
+    assert first["escrow_reclaimed"] == 75
+    assert first["escrow_already_settled"] is False
+    assert second["escrow_already_settled"] is True
+    assert execution.spawn_depth == 0
+    state = execution.plasticity["race_escrow"]
+    assert state["governor_settled"] is True
+    assert state["status"] == "reclaimed"
+
+
+def test_winner_settlement_is_idempotent_and_preserves_governor_outcome():
+    calls: list[dict] = []
+
+    def settle(**kwargs):
+        calls.append(kwargs)
+        return {"tokens": 10, "tool_cost": 0.0, "status": "spent"}
+
+    runner = _RaceOps()
+    execution = SimpleNamespace(
+        plasticity={
+            "race_escrow": {
+                "reserved": 100,
+                "spent": 0,
+                "tool_reserved": 0.0,
+                "tool_spent": 0.0,
+                "governor_settled": False,
+            }
+        },
+        spawn_depth=1,
+    )
+    runner.execution = execution
+    runner.vm = SimpleNamespace(kernel=SimpleNamespace(governor=SimpleNamespace(settle_escrow=settle)))
+    runner._settle_escrow(spent=25, tool_spent=1.0)
+    runner._settle_escrow(spent=25, tool_spent=1.0)
+    assert len(calls) == 1
+    assert execution.spawn_depth == 0
+    state = execution.plasticity["race_escrow"]
+    assert state["status"] == "spent"
+    assert state["governor"]["tokens"] == 10
+
+
+def test_commit_gate_requires_valid_certificate_digest():
+    tampered = _proof().as_dict()
+    tampered["metadata"] = {"tampered": True}
+    runner, _ = _commit_runner(cert=tampered)
+    with pytest.raises(TrustBoundaryError):
+        runner._op_commit_gate({"cert": _cert_expr()}, Instruction("COMMIT_GATE"))
+    assert "commit_gate" not in runner.vm.result.plasticity
+
+
+def test_commit_gate_refuses_proved_certificate_without_obligations():
+    runner, _ = _commit_runner(cert=Certificate(status=Verdict.PROVED).as_dict())
+    with pytest.raises(TrustBoundaryError):
+        runner._op_commit_gate({"cert": _cert_expr()}, Instruction("COMMIT_GATE"))
+    assert "commit_gate" not in runner.vm.result.plasticity
