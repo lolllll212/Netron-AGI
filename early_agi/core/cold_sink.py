@@ -195,6 +195,14 @@ def _digest(scale: int, kind: str, raw: str) -> str:
     return _native.sha256_hex(f"{scale}\x1f{kind}\x1f{raw}".encode())
 
 
+def _nonnegative_int(value: Any) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, number)
+
+
 @dataclass(frozen=True)
 class SinkRecord:
     hash: str
@@ -516,6 +524,16 @@ class ColdSink:
                         ),
                     ),
                     "rollback": bool(payload.get("rollback", False)),
+                    # Telemetry is additive: older events simply expose blanks.
+                    "prefix_sha256": str(payload.get("prefix_sha256", ""))[:64],
+                    "rejection_stage": str(payload.get("rejection_stage", ""))[:20],
+                    "model": str(payload.get("model", ""))[:100],
+                    "attempt": _nonnegative_int(payload.get("attempt", 0)),
+                    "step": _nonnegative_int(payload.get("step", 0)),
+                    "prompt_tokens": _nonnegative_int(payload.get("prompt_tokens", 0)),
+                    "cached_tokens": _nonnegative_int(payload.get("cached_tokens", 0)),
+                    "completion_tokens": _nonnegative_int(payload.get("completion_tokens", 0)),
+                    "reasoning_tokens": _nonnegative_int(payload.get("reasoning_tokens", 0)),
                 }
             )
         return {

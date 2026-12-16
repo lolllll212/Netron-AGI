@@ -725,6 +725,7 @@ class DeccHubRouter:
         self._dst_to_arm: dict[int, str] = {}
         self._arm_to_dst: dict[str, int] = {}
         self._arm_to_offset: dict[str, int] = {}
+        self._quarantined_arms: set[str] = set()
         self._graph: Any | None = None
         if arm_ids:
             self.ensure_arms(
@@ -760,6 +761,8 @@ class DeccHubRouter:
         seen: set[str] = set()
         for raw in arm_ids:
             arm = str(raw)
+            if arm in self._quarantined_arms:
+                continue
             if arm not in seen:
                 seen.add(arm)
                 ordered.append(arm)
@@ -827,7 +830,7 @@ class DeccHubRouter:
         out: dict[str, float] = {}
         for idx, raw_dst in enumerate(st["col_dst"]):
             arm = self._dst_to_arm.get(int(raw_dst))
-            if arm is None or (allowed is not None and arm not in allowed):
+            if arm is None or arm in self._quarantined_arms or (allowed is not None and arm not in allowed):
                 continue
             out[arm] = float(raw_probs[idx])
         if allowed is not None and out:
@@ -865,6 +868,15 @@ class DeccHubRouter:
         best_arm = max(arms, key=lambda a: (probs[a], a))
         return best_arm, probs[best_arm], h_norm, flags
 
+    def quarantine(self, arm_id: str) -> None:
+        """Exclude an imported arm from all routing probability mass."""
+
+        self._quarantined_arms.add(str(arm_id))
+
+    def unquarantine(self, arm_id: str, *, conductance: float = 0.5) -> None:
+        self._quarantined_arms.discard(str(arm_id))
+        self.ensure_arms((str(arm_id),), conductances={str(arm_id): float(conductance)})
+
     def observe(
         self,
         arm_id: str,
@@ -873,6 +885,8 @@ class DeccHubRouter:
         surprise: float,
         truncation_error: float = 0.0,
     ) -> tuple[str | None, float, int]:
+        if arm_id in self._quarantined_arms:
+            return None, 0.0, 0
         self.ensure_arms((arm_id,))
         assert self._graph is not None
         offset = self._arm_to_offset[arm_id]

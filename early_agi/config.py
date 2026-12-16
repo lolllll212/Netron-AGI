@@ -147,6 +147,8 @@ class Settings:
     backend: str = "classical_svd"
     directive_path: str = ":memory:"
     learning_mode: str = "legacy"
+    structured_output: bool = True
+    max_root_cause_chars: int = 800
 
     @classmethod
     def from_env(
@@ -198,6 +200,10 @@ class Settings:
             mera_path=mera_path,
             max_files=_int(source, "EARLY_AGI_MAX_FILES", 200, minimum=1, maximum=100_000),
             llm_enabled=_bool(source, "EARLY_AGI_LLM_ENABLED", explicit_llm),
+            structured_output=_bool(source, "EARLY_AGI_STRUCTURED_OUTPUT", True),
+            max_root_cause_chars=_int(
+                source, "EARLY_AGI_MAX_ROOT_CAUSE_CHARS", 800, minimum=100, maximum=2000
+            ),
             extra={
                 key: value
                 for key, value in source.items()
@@ -301,5 +307,7 @@ _KNOWN_ENV = frozenset(
         "EARLY_AGI_MERA",
         "EARLY_AGI_MAX_FILES",
         "EARLY_AGI_LLM_ENABLED",
+        "EARLY_AGI_STRUCTURED_OUTPUT",
+        "EARLY_AGI_MAX_ROOT_CAUSE_CHARS",
     }
 )

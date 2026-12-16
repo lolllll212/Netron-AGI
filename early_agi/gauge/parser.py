@@ -6,6 +6,12 @@ from . import ast as g
 from .lexer import Token, tokenize
 from .span import GaugeSyntaxError, Span
 
+# Statement keywords that can never be an uncall transform name; seeing one
+# right after ``uncall`` means the uncall itself is bare (on_fail scope unwind).
+_UNCALL_NAME_EXEMPT = frozenset(
+    {"uncall", "evolve", "collapse", "recall", "synthesize", "race", "commit_iff", "on_fail", "probe"}
+)
+
 
 class GaugeParser:
     def __init__(self, tokens: list[Token]) -> None:
@@ -162,7 +168,12 @@ class GaugeParser:
         self.expect("PUNCT", "{")
         stmts: list[g.Statement] = []
         while self.peek().value != "}":
+            if self.peek().value == ";":
+                self.advance()
+                continue
             stmts.append(self.parse_stmt())
+            while self.peek().value == ";":
+                self.advance()  # optional statement terminator
         end = self.expect("PUNCT", "}")
         return stmts, end.span
 
@@ -208,9 +219,26 @@ class GaugeParser:
             self.expect("PUNCT", "[")
             gates = self.parse_ident_list("]")
             self.expect("PUNCT", "]")
+            escrow: dict[str, g.Expr] = {}
+            if self.peek().kind == "IDENT" and self.peek().value == "escrow":
+                if self.peek(1).value != "(":
+                    raise GaugeSyntaxError("escrow requires (keyword arguments)", self.peek(1).span)
+                self.advance()
+                escrow_args, escrow, escrow_end = self.parse_call_args()
+                if escrow_args:
+                    raise GaugeSyntaxError("escrow accepts only keyword arguments", escrow_end)
             self.expect("ARROW")
             winner = self.expect("IDENT")
-            return g.RaceStmt(branches, gates, winner.value, kw.span.merge(winner.span))
+            end = escrow_end if escrow else winner.span
+            return g.RaceStmt(branches, gates, winner.value, kw.span.merge(end), escrow)
+
+        if kw := self.match_word("commit_iff"):
+            cert = self.parse_expr()
+            return g.CommitStmt(cert, kw.span.merge(cert.span))
+
+        if kw := self.match_word("on_fail"):
+            body, end_span = self.parse_block()
+            return g.FailHandler(body, kw.span.merge(end_span))
 
         if kw := self.match_word("recall"):
             if self.match_word("analogy"):
@@ -223,14 +251,24 @@ class GaugeParser:
             return g.RecallStmt(cond, kw.span.merge(cond.span), kind="sink")
 
         if kw := self.match_word("uncall"):
-            name_tok = self.expect("IDENT")
+            name_tok: Token | None = None
             args: list[g.Expr] = []
-            end = name_tok.span
+            end = kw.span
+            # ``uncall name`` / ``uncall name(...)`` is the named form; a bare
+            # ``uncall`` (scope unwind, only legal inside on_fail bodies) is
+            # followed by ``;``, ``}``, EOF, or another statement keyword.
+            nxt = self.peek()
+            if nxt.kind == "IDENT" and nxt.value not in _UNCALL_NAME_EXEMPT:
+                name_tok = self.advance()
+                end = name_tok.span
             if self.peek().value == "(":
-                args, kwargs, end = self.parse_call_args()
+                args, kwargs, args_end = self.parse_call_args()
+                end = args_end
                 if kwargs:
                     raise GaugeSyntaxError("uncall does not accept keyword arguments", end)
-            return g.UncallStmt(name_tok.value, args, kw.span.merge(end))
+            if name_tok is None and args:
+                raise GaugeSyntaxError("bare uncall does not accept arguments", end)
+            return g.UncallStmt(name_tok.value if name_tok is not None else None, args, kw.span.merge(end))
 
         if self.peek().kind == "IDENT" and self.peek().value == "collapse" and self.peek(1).value == "(":
             start = self.peek().span

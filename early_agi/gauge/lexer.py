@@ -16,7 +16,7 @@ TOKEN_SPEC: list[tuple[str, str]] = [
     ("INT", r"\d+"),
     ("STRING", r'"(?:\\.|[^"\\])*"'),
     ("IDENT", r"[A-Za-z_][A-Za-z0-9_]*"),
-    ("PUNCT", r"[{}()\[\],:.]"),
+    ("PUNCT", r"[{}()\[\],:;.]"),
     ("NEWLINE", r"\n"),
     ("SKIP", r"[ \t\r]+"),
     ("MISMATCH", r"."),

@@ -838,6 +838,49 @@ class ReflexLibrary:
             ),
         )
 
+    def match_schema(
+        self,
+        root: str | Path,
+        path: str,
+        *,
+        target_types: Mapping[str, Any] | None = None,
+        probe_bindings: Mapping[str, Any] | None = None,
+    ) -> Any | None:
+        """Parameterized fallback for exact-hash misses; result stays untrusted."""
+
+        from .ast_schema import InstantiationResult
+
+        target = Path(root) / path
+        try:
+            target_src = target.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        result = self.graph.match_ast_schema(
+            target_src,
+            target_types=target_types,
+            probe_bindings=probe_bindings,
+        )
+        return result if isinstance(result, InstantiationResult) else None
+
+    def match_or_schema(
+        self,
+        root: str | Path,
+        path: str,
+        *,
+        task: str | None = None,
+        target_types: Mapping[str, Any] | None = None,
+        probe_bindings: Mapping[str, Any] | None = None,
+    ) -> Any | None:
+        """Try exact pre-state replay first, then guarded AST generalization."""
+
+        exact = self.match(root, task=task)
+        if exact is not None:
+            return exact
+        return self.match_schema(root, path, target_types=target_types, probe_bindings=probe_bindings)
+
+    def record_schema_outcome(self, node_hash: str, *, ok: bool, reason: str = "") -> dict[str, Any]:
+        return self.graph.record_ast_schema_outcome(node_hash, ok=ok, reason=reason)
+
     def record(
         self,
         reflex: CompiledReflex,

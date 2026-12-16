@@ -325,3 +325,35 @@ The complete checked example is `examples/netron_race.gauge`. Completed outcomes
 are accumulated in `GaugeRunResult.races: list[GaugeRaceOutcome]` as well as the
 legacy plasticity detail. JSON includes `races` only for runs with outcomes so
 existing no-race consumers and baseline parity are unchanged.
+
+### Escrow, commit gate, and on_fail
+
+An escrowed race reserves a bounded share of the token budget before spawning,
+requires a read-only verification extern op in `under []`, and enforces the hard
+spawn-depth cap (2) and a minimum token floor — all checked statically in
+`checker.py` and refused at runtime into `on_fail`:
+
+```gauge
+race [module_cut, dependency_cut] under [syntax_valid, verify_disjoint_footprints] escrow(share=0.4, eta_floor=eta_high, max_depth=2, min_tokens=2000) -> winner
+commit_iff winner.cert
+...
+on_fail {
+    uncall;
+}
+```
+
+- `escrow(share, eta_floor, max_depth, min_tokens)` — keyword arguments only;
+  `share` in `(0, 1]`, `max_depth` a positive integer `<= 2`, `min_tokens` a
+  non-negative integer. Cross-partition footprint disjointness is recorded as an
+  obligation and downgrades the race to the serialized fallback until proved.
+- `commit_iff <expr>` — trust-boundary gate (`COMMIT_GATE`). The raced work is
+  committed only when the winner's certificate status is `PROVED`; `REFUTED`
+  emits CEGIS feedback for the router and `UNKNOWN`/missing certificates abort.
+  Never commits otherwise.
+- `on_fail { uncall; }` — recovery-only block (uncall statements only, checked).
+  On failure the runtime reclaims unspent escrow, appends the failure record to
+  the ColdSink (the WAL is never rolled back), and cancels the losing DECC edge
+  when a schedule graph is attached. A bare `uncall;` unwinds the trap-scope
+  inverse stack; `uncall t` / `uncall t(...)` keeps the named-transform form.
+
+The complete checked example is `examples/netron_escrow_race.gauge`.

@@ -37,6 +37,10 @@ KNOWN_GOVERN_OPTIONS = {
     "gate_bits",
     "adaptation_rate",
 }
+# Hard safety caps for escrowed spectral races.  These live only in the
+# checker: the compiler and VM enforce the parsed values but never relax them.
+MAX_SPAWN_DEPTH = 2
+ESCROW_KEYS = frozenset({"share", "eta_floor", "max_depth", "min_tokens"})
 READ_ONLY_FOOTPRINTS = frozenset({"none", "read", "readonly", "read_only"})
 
 
@@ -233,6 +237,8 @@ def _check_transform(
                 g.TrapHandler,
                 g.ProbeStmt,
                 g.RaceStmt,
+                g.CommitStmt,
+                g.FailHandler,
             ),
         ):
             issues.append(
@@ -251,14 +257,23 @@ def _check_transform(
                     stmt.span,
                 )
             )
-        if isinstance(stmt, g.UncallStmt) and stmt.transform not in transforms:
-            issues.append(
-                CheckIssue(
-                    "error",
-                    f"uncall references unknown transform {stmt.transform!r}",
-                    stmt.span,
+        if isinstance(stmt, g.UncallStmt):
+            if stmt.transform is None:
+                issues.append(
+                    CheckIssue(
+                        "error",
+                        "bare uncall is only allowed inside an on_fail body",
+                        stmt.span,
+                    )
                 )
-            )
+            elif stmt.transform not in transforms:
+                issues.append(
+                    CheckIssue(
+                        "error",
+                        f"uncall references unknown transform {stmt.transform!r}",
+                        stmt.span,
+                    )
+                )
         expressions: list[g.Expr] = []
         if isinstance(stmt, g.ExprStmt):
             expressions.append(stmt.expr)
@@ -309,6 +324,105 @@ def _check_analogy_condition(cond: g.Expr, issues: list[CheckIssue]) -> None:
         issues.append(CheckIssue("warning", "analogy condition should reference 'similarity'", cond.span))
 
 
+def _check_escrow(
+    stmt: g.RaceStmt,
+    *,
+    verification_ops: list[str],
+    issues: list[CheckIssue],
+) -> None:
+    """Escrow invariants: hard spawn-depth cap, token floor, bounded share."""
+    if not stmt.escrow:
+        return
+    for key in stmt.escrow:
+        if key not in ESCROW_KEYS:
+            issues.append(CheckIssue("error", f"unknown escrow option {key!r}", stmt.span))
+    if "max_depth" not in stmt.escrow:
+        issues.append(
+            CheckIssue(
+                "error",
+                f"escrowed child spawn requires explicit max_depth <= {MAX_SPAWN_DEPTH}",
+                stmt.span,
+            )
+        )
+    if "min_tokens" not in stmt.escrow:
+        issues.append(CheckIssue("error", "escrowed child spawn requires explicit min_tokens > 0", stmt.span))
+    if "share" in stmt.escrow:
+        share = literal_number(stmt.escrow["share"])
+        if share is None or not 0.0 < share <= 1.0:
+            issues.append(CheckIssue("error", "escrow share must be a number in (0, 1]", stmt.span))
+    if "max_depth" in stmt.escrow:
+        depth = literal_number(stmt.escrow["max_depth"])
+        if depth is None or depth < 1 or not float(depth).is_integer():
+            issues.append(CheckIssue("error", "escrow max_depth must be a positive integer", stmt.span))
+        elif depth > MAX_SPAWN_DEPTH:
+            issues.append(
+                CheckIssue(
+                    "error",
+                    f"escrow max_depth {depth:g} exceeds hard spawn-depth cap {MAX_SPAWN_DEPTH}",
+                    stmt.span,
+                )
+            )
+    if "min_tokens" in stmt.escrow:
+        floor = literal_number(stmt.escrow["min_tokens"])
+        if floor is None or floor <= 0 or not float(floor).is_integer():
+            issues.append(CheckIssue("error", "escrow min_tokens must be a positive integer", stmt.span))
+    if "eta_floor" in stmt.escrow:
+        expr = stmt.escrow["eta_floor"]
+        if isinstance(expr, g.IdentExpr) and expr.name not in KNOWN_GOVERN_OPTIONS:
+            issues.append(
+                CheckIssue(
+                    "warning", f"escrow eta_floor {expr.name!r} is not a declared govern option", expr.span
+                )
+            )
+    if not verification_ops:
+        issues.append(
+            CheckIssue(
+                "error",
+                "escrowed race requires at least one read-only verification extern op "
+                "(e.g. verify_disjoint_footprints) in under []",
+                stmt.span,
+            )
+        )
+
+
+def _check_commit(stmt: g.CommitStmt, *, race_winners: set[str], issues: list[CheckIssue]) -> None:
+    """commit_iff may only reference a certificate of an in-scope race winner."""
+    idents = [node for node in expr_nodes(stmt.cert) if isinstance(node, g.IdentExpr)]
+    if not idents or idents[0].name not in race_winners:
+        issues.append(
+            CheckIssue(
+                "error",
+                "commit_iff certificate must reference a race winner variable "
+                "(e.g. 'commit_iff winner.cert')",
+                stmt.span,
+            )
+        )
+
+
+def _check_fail_handler(
+    stmt: g.FailHandler,
+    *,
+    transforms: dict[str, g.TransformDecl],
+    issues: list[CheckIssue],
+) -> None:
+    """on_fail bodies are recovery-only: uncall statements, nothing else."""
+    if not stmt.body:
+        issues.append(CheckIssue("error", "on_fail body must contain at least one uncall", stmt.span))
+    for sub in stmt.body:
+        if not isinstance(sub, g.UncallStmt):
+            issues.append(
+                CheckIssue(
+                    "error",
+                    f"on_fail body may contain only uncall statements, got {type(sub).__name__}",
+                    getattr(sub, "span", stmt.span),
+                )
+            )
+        elif sub.transform is not None and sub.transform not in transforms:
+            issues.append(
+                CheckIssue("error", f"uncall references unknown transform {sub.transform!r}", sub.span)
+            )
+
+
 def _check_race(
     stmt: g.RaceStmt,
     *,
@@ -327,9 +441,19 @@ def _check_race(
         issues.append(CheckIssue("error", "race branch names must be distinct", stmt.span))
     if not race_gates:
         issues.append(CheckIssue("error", "race requires at least one gate under []", stmt.span))
+    verification_ops: list[str] = []
     for gate_name in race_gates:
-        if gate_name not in gates:
-            issues.append(CheckIssue("error", f"race references unknown gate {gate_name!r}", stmt.span))
+        if gate_name in gates:
+            continue
+        verify_op = ops.get(gate_name)
+        if stmt.escrow and verify_op is not None and not _mutating_footprint(verify_op.deforms):
+            # Escrowed races may name read-only verification extern ops
+            # (e.g. verify_disjoint_footprints) alongside declared gates;
+            # mutating ops are never acceptable as race verification.
+            verification_ops.append(gate_name)
+            continue
+        issues.append(CheckIssue("error", f"race references unknown gate {gate_name!r}", stmt.span))
+    _check_escrow(stmt, verification_ops=verification_ops, issues=issues)
     for branch in branches:
         op = ops.get(branch)
         transform = transforms.get(branch)
@@ -378,6 +502,7 @@ def _check_govern(
     issues: list[CheckIssue],
 ) -> set[str]:
     collapsed: set[str] = set()
+    race_winners: set[str] = set()
     eta_min = literal_number(decl.config.get("eta_min"))
     chi_max = literal_number(decl.config.get("chi_max"))
     if eta_min is None or eta_min < 0:
@@ -433,6 +558,7 @@ def _check_govern(
                 transforms=transforms,
                 issues=issues,
             )
+            race_winners.add(stmt.winner)
         elif isinstance(stmt, g.RecallStmt):
             if stmt.kind == "analogy":
                 _check_analogy_condition(stmt.condition, issues)
@@ -462,8 +588,16 @@ def _check_govern(
                 collapsed.add(stmt.manifold)
             if stmt.sink != "sink":
                 issues.append(CheckIssue("error", "collapse must route to 'sink'", stmt.span))
+        elif isinstance(stmt, g.CommitStmt):
+            _check_commit(stmt, race_winners=race_winners, issues=issues)
+        elif isinstance(stmt, g.FailHandler):
+            _check_fail_handler(stmt, transforms=transforms, issues=issues)
         elif isinstance(stmt, g.UncallStmt):
-            if stmt.transform not in transforms:
+            if stmt.transform is None:
+                issues.append(
+                    CheckIssue("error", "bare uncall is only allowed inside an on_fail body", stmt.span)
+                )
+            elif stmt.transform not in transforms:
                 issues.append(
                     CheckIssue("error", f"uncall references unknown transform {stmt.transform!r}", stmt.span)
                 )

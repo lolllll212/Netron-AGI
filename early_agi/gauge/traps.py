@@ -56,8 +56,19 @@ class TrapRunner:
             executor(child)
 
     def uncall_transform(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        name = str(args["transform"])
-        transform = self.vm.execution.transforms.get(name)
+        name = args.get("transform")
+        if name is None:
+            # Bare ``uncall;`` inside an on_fail body: unwind every reversible
+            # frame accumulated in the current trap scope and restore kernel
+            # bookkeeping.  VM state only — token spend and sink appends are
+            # never rolled back; the failure itself is preserved in the sink.
+            frames = self.rollback_inverse_stack()
+            execution = self.vm.execution
+            self.vm.kernel.restore_checkpoint(execution.kernel_checkpoint)
+            self.vm.kernel.reconcile_gates(execution.plain_state())
+            execution.gate_state_committed = True
+            return {"transform": None, "unwound": frames, "scope": "trap"}
+        transform = self.vm.execution.transforms.get(str(name))
         context = self.vm.execution.evaluation_context()
         evaluated_args = [evaluate(item, context) for item in args.get("args", ())]
         manifold = next(
@@ -65,7 +76,7 @@ class TrapRunner:
             None,
         )
         restored = transform.uncall(manifold) if transform is not None else None
-        return {"transform": name, "restored": restored.name if restored else ""}
+        return {"transform": str(name), "restored": restored.name if restored else ""}
 
     def recall_sink(self, condition: Any | None) -> dict[str, Any]:
         execution = self.vm.execution

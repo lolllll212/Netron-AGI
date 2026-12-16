@@ -31,6 +31,8 @@ def _analogy_threshold(expr: g.Expr) -> float:
 class GaugeCompiler:
     def __init__(self, checked: CheckedProgram) -> None:
         self.checked = checked
+        # Compiled ``on_fail`` body attached to trust-boundary instructions.
+        self._fail_body: tuple[Instruction, ...] = ()
 
     def compile(self) -> ProgramIR:
         setup: list[Instruction] = []
@@ -108,10 +110,27 @@ class GaugeCompiler:
         return ProgramIR(tuple(setup), tuple(body), metadata, self.checked.program.span)
 
     def _compile_block(self, stmts: list[g.Statement]) -> list[Instruction]:
-        out: list[Instruction] = []
+        # ``on_fail { ... }`` is recovery-only: it never executes on the happy
+        # path.  Instead its compiled body is attached to every trust-boundary
+        # instruction (RACE_BRANCHES, COMMIT_GATE) in this lexical scope so a
+        # failed race or refused commit can unwind deterministically.
+        fail_body: tuple[Instruction, ...] = ()
+        kept: list[g.Statement] = []
         for stmt in stmts:
-            out.extend(self._compile_stmt(stmt))
-        return out
+            if isinstance(stmt, g.FailHandler):
+                fail_body = tuple(self._compile_block(stmt.body))
+                continue
+            kept.append(stmt)
+        outer = self._fail_body
+        if fail_body:
+            self._fail_body = fail_body
+        try:
+            out: list[Instruction] = []
+            for stmt in kept:
+                out.extend(self._compile_stmt(stmt))
+            return out
+        finally:
+            self._fail_body = outer
 
     def _compile_stmt(self, stmt: g.Statement) -> list[Instruction]:
         if isinstance(stmt, g.EvolveStmt):
@@ -182,7 +201,17 @@ class GaugeCompiler:
                         "branches": list(stmt.branches),
                         "gates": list(stmt.gates),
                         "winner": stmt.winner,
+                        "escrow": dict(stmt.escrow),
+                        "fail_body": self._fail_body,
                     },
+                    span=stmt.span,
+                )
+            ]
+        if isinstance(stmt, g.CommitStmt):
+            return [
+                Instruction(
+                    "COMMIT_GATE",
+                    {"cert": stmt.cert, "fail_body": self._fail_body},
                     span=stmt.span,
                 )
             ]

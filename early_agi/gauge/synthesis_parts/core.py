@@ -132,6 +132,31 @@ class _SynthesisCore:
                 selected.append(default)
         return selected
 
+    def promote_schema(
+        self,
+        schema: Any,
+        certificate: Any,
+        *,
+        predicate: str,
+        assumptions: Sequence[str],
+        eta_cog_gain: float = 0.0,
+        regression_bounds: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Promote a schema only with fresh local V0-V6 evidence."""
+
+        if self.reflex_library is None:
+            from early_agi.verify import TrustBoundaryError
+
+            raise TrustBoundaryError("schema promotion requires a bound ReflexLibrary/MeraGraph")
+        return self.reflex_library.graph.promote_ast_schema(
+            schema,
+            certificate,
+            predicate=predicate,
+            assumptions=assumptions,
+            eta_cog_gain=eta_cog_gain,
+            regression_bounds=regression_bounds,
+        )
+
     def synthesize(
         self,
         op_name: str,
@@ -206,4 +231,9 @@ class _SynthesisCore:
             replay=replay,
             registered=registered,
             promoted=promoted,
+            proof=(
+                dict(artifact.payload["proof"])
+                if isinstance(artifact.payload.get("proof"), Mapping)
+                else None
+            ),
         )

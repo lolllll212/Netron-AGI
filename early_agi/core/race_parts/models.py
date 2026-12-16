@@ -103,12 +103,19 @@ class RaceConfig:
     model: str = ""
     seed: int = 0
     max_tokens_per_branch: int = 4096
+    # Optional tool-call escrow; zero preserves legacy unlimited accounting.
+    max_tool_cost_per_branch: float = 0.0
     max_workers: int = 4
     executor: str = "process"
     timeout_s: float = 60.0
     user_id: str | None = None
     agent_id: str | None = None
     mera_path: str | None = None
+    # Per-branch non-boundary allowlists and shared read-only cut-edge paths.
+    partition_paths: tuple[tuple[str, ...], ...] = ()
+    read_only_paths: tuple[str, ...] = ()
+    serialized: bool = False
+    verify_candidates: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +142,9 @@ class BranchSpec:
     lease_ttl_s: float
     overhead_tokens: int
     tool_overhead: float
+    allowed_paths: tuple[str, ...] | None = None
+    read_only_paths: tuple[str, ...] = ()
+    verify_candidates: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +226,9 @@ class BranchRaceResult:
     max_tokens_per_branch: int
     sandbox_modes: tuple[str, ...]
     mera_path: str
+    serialized: bool = False
+    read_only_paths: tuple[str, ...] = ()
+    partition_paths: tuple[tuple[str, ...], ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -226,7 +239,7 @@ class BranchRaceResult:
         return self.winner.edits if self.winner is not None else ()
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "ok": self.ok,
             "offline": True,
             "network_calls": 0,
@@ -254,3 +267,10 @@ class BranchRaceResult:
             "sandbox_modes": list(self.sandbox_modes),
             "branches": [result.as_dict() for result in self.branches],
         }
+        if self.serialized or self.read_only_paths or self.partition_paths:
+            result["partitioning"] = {
+                "serialized": self.serialized,
+                "read_only_paths": list(self.read_only_paths),
+                "partition_paths": [list(paths) for paths in self.partition_paths],
+            }
+        return result

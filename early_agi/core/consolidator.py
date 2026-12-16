@@ -220,13 +220,64 @@ def consolidate(sink_path, *, user_id=None, agent_id=None, min_eta=0.15, min_sup
     return report
 
 
+def export_latest_quotient(sink_path, *, user_id=None, agent_id=None, node_hash=None, key, kid):
+    """Detached-sign the newest promoted L2 quotient without executing it."""
+
+    from early_agi.a2a.signing import sign_artifact
+    from early_agi.memory.ast_schema import export_quotient_agent
+
+    scope = SinkScope(user_id=user_id, agent_id=agent_id)
+    path = str(Path(sink_path).resolve())
+    with (
+        ColdSink(path, scope=scope) as sink,
+        MeraGraph(sink, graph_path(path, user_id, agent_id)) as graph,
+    ):
+        candidates = [
+            (node, schema)
+            for node, schema in graph.ast_schemas()
+            if node["scale"] >= 2
+            and schema.proof is not None
+            and (node_hash is None or node["hash"] == node_hash)
+        ]
+        if not candidates:
+            raise ValueError("no promoted L2 proof-carrying schema is available for quotient export")
+        _node, schema = candidates[0]
+        artifact = export_quotient_agent(schema)
+        return sign_artifact(artifact, key=key, kid=kid)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sink", required=True)
     parser.add_argument("--user-id")
     parser.add_argument("--agent-id")
     parser.add_argument("--watch-interval", type=float)
+    parser.add_argument("--export-quotient", action="store_true")
+    parser.add_argument("--node", help="optional quotient node hash")
+    parser.add_argument("--key", help="HMAC key (or NETRON_QUOTIENT_KEY)")
+    parser.add_argument("--kid", default="netron-local")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.export_quotient:
+        import os
+
+        key_text = args.key or os.environ.get("NETRON_QUOTIENT_KEY", "")
+        if not key_text:
+            parser.error("--export-quotient requires --key or NETRON_QUOTIENT_KEY")
+        package = export_latest_quotient(
+            args.sink,
+            user_id=args.user_id,
+            agent_id=args.agent_id,
+            node_hash=args.node,
+            key=key_text.encode("utf-8"),
+            kid=args.kid,
+        )
+        encoded = json.dumps(package, sort_keys=True) + "\n"
+        if args.output:
+            args.output.write_text(encoded, encoding="utf-8")
+        else:
+            print(encoded, end="", flush=True)
+        return 0
     if args.watch_interval is not None and args.watch_interval <= 0:
         parser.error("--watch-interval must be positive")
     try:

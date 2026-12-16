@@ -27,9 +27,11 @@ __all__ = [
     "BoundedChiBackend",
     "FactorizationResult",
     "GibbsSample",
+    "SpectralPartition",
     "THRMLAdapter",
     "ThrmlUnavailableError",
     "available_thrml_adapter",
+    "spectral_split",
 ]
 
 _RANK_KEY = "chi_max"
@@ -197,6 +199,206 @@ def available_thrml_adapter() -> THRMLAdapter:
         except importlib.metadata.PackageNotFoundError:
             version = "optional"
     return THRMLAdapter(available=found, version=version)
+
+
+@dataclass(frozen=True, slots=True)
+class SpectralPartition:
+    """A deterministic bipartite co-clustering of entities and constraints."""
+
+    entities: tuple[tuple[int, ...], ...] = ()
+    constraints: tuple[tuple[int, ...], ...] = ()
+    boundary_entities: frozenset[int] = frozenset()
+    boundary_constraints: frozenset[int] = frozenset()
+    cut_edges: tuple[tuple[int, int], ...] = ()
+    chi: int = 0
+    normalized_cut: float = 0.0
+    singular_values: tuple[float, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def entity_partitions(self) -> tuple[tuple[int, ...], ...]:
+        return self.entities
+
+    @property
+    def constraint_partitions(self) -> tuple[tuple[int, ...], ...]:
+        return self.constraints
+
+    @property
+    def boundary_symbols(self) -> frozenset[int]:
+        return self.boundary_entities
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "entities": [list(group) for group in self.entities],
+            "constraints": [list(group) for group in self.constraints],
+            "boundary_entities": sorted(self.boundary_entities),
+            "boundary_constraints": sorted(self.boundary_constraints),
+            "cut_edges": [list(edge) for edge in self.cut_edges],
+            "chi": self.chi,
+            "normalized_cut": round(self.normalized_cut, 10),
+            "singular_values": [round(value, 10) for value in self.singular_values],
+            "metadata": dict(self.metadata),
+        }
+
+
+def _normalized_partition_rows(labels: np.ndarray, size: int) -> np.ndarray:
+    lengths = np.linalg.norm(labels, axis=1, keepdims=True)
+    return np.divide(labels, lengths, out=np.zeros_like(labels), where=lengths > 1e-15)
+
+
+def _kmeans(points: np.ndarray, k: int, *, iterations: int = 40) -> np.ndarray:
+    """Deterministic farthest-point seeding; no scikit-learn dependency."""
+
+    count = points.shape[0]
+    centers = [0]
+    for _ in range(1, k):
+        distances = np.min(
+            np.stack([np.sum((points - points[center]) ** 2, axis=1) for center in centers]),
+            axis=0,
+        )
+        distances[centers] = -1.0
+        centers.append(int(np.argmax(distances)))
+    center_points = points[centers].copy()
+    labels = np.zeros(count, dtype=np.int64)
+    for _ in range(iterations):
+        distances = np.stack([np.sum((points - center) ** 2, axis=1) for center in center_points])
+        updated = np.argmin(distances, axis=0)
+        if np.array_equal(updated, labels) and _ > 0:
+            break
+        labels = updated
+        for cluster in range(k):
+            members = points[labels == cluster]
+            if members.size:
+                center_points[cluster] = np.mean(members, axis=0)
+                continue
+            # Empty clusters are restarted on the point with the weakest fit.
+            nearest = np.min(distances, axis=0)
+            nearest[np.flatnonzero(np.bincount(labels, minlength=k) == 1)] = -1.0
+            center_points[cluster] = points[int(np.argmax(nearest))]
+    return labels
+
+
+def _normalized_cut(values: np.ndarray, labels: np.ndarray, k: int) -> float:
+    rows = values.shape[0]
+    total = float(np.sum(values))
+    if total <= 0.0:
+        return 0.0
+    score = 0.0
+    for cluster in range(k):
+        left_mask = labels[:rows] == cluster
+        right_mask = labels[rows:] == cluster
+        volume = float(np.sum(values[left_mask, :]) + np.sum(values[:, right_mask]))
+        if volume <= 1e-15:
+            continue
+        cut = float(np.sum(values[left_mask, :][:, ~right_mask]))
+        score += cut / volume
+    return score
+
+
+def spectral_split(matrix: Any, chi_max: int = 2) -> SpectralPartition:
+    """Dhillon-style bipartite spectral co-clustering with a hard ``chi_max``.
+
+    The normalized matrix is ``Dr^-1/2 M Dc^-1/2``.  Leading left/right
+    singular vectors form one joint entity/constraint embedding, clustered by a
+    deterministic k-means.  Candidates up to ``chi_max`` are scored by their
+    normalized cut.  Entities or constraints touching multiple opposite-side
+    partitions are returned as cut-edge boundary symbols.
+    """
+
+    values = _matrix(matrix)
+    if chi_max < 1:
+        raise ValueError("chi_max must be >= 1")
+    if np.any(values < 0.0):
+        raise ValueError("entity-constraint weights must be non-negative")
+    rows, cols = values.shape
+    row_degree = np.sum(values, axis=1)
+    col_degree = np.sum(values, axis=0)
+    active_rows = np.flatnonzero(row_degree > 0.0)
+    active_cols = np.flatnonzero(col_degree > 0.0)
+    max_rank = min(int(chi_max), int(active_rows.size), int(active_cols.size))
+    best: tuple[float, int, np.ndarray] | None = None
+    singular_values: tuple[float, ...] = ()
+    if max_rank > 0:
+        active = values[np.ix_(active_rows, active_cols)]
+        normalized = active / np.sqrt(row_degree[active_rows, None] * col_degree[active_cols][None, :])
+        factored = BoundedChiBackend().factorize(normalized, options={_RANK_KEY: max_rank}, seed=17)
+        singular_values = tuple(float(value) for value in factored.S)
+        left = factored.U / np.sqrt(row_degree[active_rows, None])
+        right = factored.Vh.T / np.sqrt(col_degree[active_cols][:, None])
+        for k in range(1, max_rank + 1):
+            if k == 1 and max_rank > 1:
+                continue  # a one-cluster cut is trivially zero and uninformative
+            joint = _normalized_partition_rows(
+                np.vstack([left[:, :k], right[:, :k]]), left.shape[0] + right.shape[0]
+            )
+            labels = _kmeans(joint, k)
+            score = _normalized_cut(active, labels, k)
+            if best is None or score < best[0] - 1e-12 or (abs(score - best[0]) <= 1e-12 and k > best[1]):
+                best = (score, k, labels)
+    if best is None:
+        best = (0.0, 1, np.zeros(active_rows.size + active_cols.size, dtype=np.int64))
+    score, k, active_labels = best
+    entity_groups: list[list[int]] = [[] for _ in range(k)]
+    constraint_groups: list[list[int]] = [[] for _ in range(k)]
+    for local, original in enumerate(active_rows):
+        entity_groups[int(active_labels[local])].append(int(original))
+    for local, original in enumerate(active_cols):
+        constraint_groups[int(active_labels[active_rows.size + local])].append(int(original))
+    paired_groups = []
+    for cluster in range(k):
+        left = entity_groups[cluster]
+        right = constraint_groups[cluster]
+        if left or right:
+            paired_groups.append((min(left + right), left, right))
+    paired_groups.sort(key=lambda item: item[0])
+    entity_groups = [item[1] for item in paired_groups]
+    constraint_groups = [item[2] for item in paired_groups]
+    # Preserve a shared cluster id even if one side of the bipartition is empty.
+    group_count = len(paired_groups)
+    labels_by_entity = {index: group for group, members in enumerate(entity_groups) for index in members}
+    labels_by_constraint = {
+        index: group for group, members in enumerate(constraint_groups) for index in members
+    }
+    cut_edges: list[tuple[int, int]] = []
+    boundary_entities: set[int] = set()
+    boundary_constraints: set[int] = set()
+    for row in active_rows:
+        destinations = {labels_by_constraint.get(int(col), -1) for col in np.flatnonzero(values[row] > 0.0)}
+        if len(destinations) > 1:
+            boundary_entities.add(int(row))
+        for col in np.flatnonzero(values[row] > 0.0):
+            if labels_by_entity.get(int(row), -1) != labels_by_constraint.get(int(col), -1):
+                cut_edges.append((int(row), int(col)))
+                boundary_entities.add(int(row))
+                boundary_constraints.add(int(col))
+    for col in active_cols:
+        sources = {labels_by_entity.get(int(row), -1) for row in np.flatnonzero(values[:, col] > 0.0)}
+        if len(sources) > 1:
+            boundary_constraints.add(int(col))
+    isolated_entities = sorted(set(range(rows)) - set(int(index) for index in active_rows))
+    isolated_constraints = sorted(set(range(cols)) - set(int(index) for index in active_cols))
+    for index in isolated_entities:
+        entity_groups.append([index])
+    for index in isolated_constraints:
+        constraint_groups.append([index])
+    entity_groups = sorted((sorted(group) for group in entity_groups), key=lambda group: group[0])
+    constraint_groups = sorted((sorted(group) for group in constraint_groups), key=lambda group: group[0])
+    return SpectralPartition(
+        entities=tuple(tuple(group) for group in entity_groups),
+        constraints=tuple(tuple(group) for group in constraint_groups),
+        boundary_entities=frozenset(boundary_entities),
+        boundary_constraints=frozenset(boundary_constraints),
+        cut_edges=tuple(cut_edges),
+        chi=group_count + len(isolated_entities) + len(isolated_constraints),
+        normalized_cut=float(score),
+        singular_values=singular_values,
+        metadata={
+            "method": "dhillon-bipartite-normalized-cut",
+            "chi_max": int(chi_max),
+            "clusters": group_count,
+            "shape": [rows, cols],
+        },
+    )
 
 
 class BoundedChiBackend:

@@ -16,6 +16,7 @@ from .pacing import RequestPacer, retry_after
 
 __all__ = [
     "LLMError",
+    "LLMHTTPError",
     "LLMReply",
     "LLMUnavailable",
     "OpenAICompatibleClient",
@@ -25,6 +26,14 @@ __all__ = [
 
 class LLMError(RuntimeError):
     """Transport or protocol failure."""
+
+
+class LLMHTTPError(LLMError):
+    """Non-retryable HTTP status returned by the provider."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = int(status)
 
 
 class LLMUnavailable(LLMError):
@@ -162,6 +171,7 @@ class OpenAICompatibleClient:
         messages: Sequence[Mapping[str, str]],
         *,
         json_mode: bool = False,
+        json_schema: dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         timeout: float | None = None,
@@ -172,7 +182,12 @@ class OpenAICompatibleClient:
             "temperature": self.temperature if temperature is None else float(temperature),
             "stream": False,
         }
-        if json_mode:
+        if json_schema is not None:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "tool_action", "strict": True, "schema": json_schema},
+            }
+        elif json_mode:
             payload["response_format"] = {"type": "json_object"}
         if max_tokens is not None:
             payload["max_tokens"] = int(max_tokens)
@@ -196,7 +211,7 @@ class OpenAICompatibleClient:
                 break
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "backslashreplace")[:800]
-                last_error = LLMError(f"{self.endpoint} returned HTTP {exc.code}: {detail}")
+                last_error = LLMHTTPError(f"{self.endpoint} returned HTTP {exc.code}: {detail}", exc.code)
                 self.uncertain_usage_attempts += int(exc.code != 429)
                 delay = retry_after(exc.headers.get("Retry-After") if exc.headers else None)
                 if exc.code == 429 and attempt < self.max_retries:
@@ -251,7 +266,9 @@ class OpenAICompatibleClient:
     def chat_json(
         self,
         messages: Sequence[Mapping[str, str]],
+        *,
+        json_schema: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[Any, LLMReply]:
-        reply = self.chat(messages, json_mode=True, **kwargs)
+        reply = self.chat(messages, json_mode=(json_schema is None), json_schema=json_schema, **kwargs)
         return extract_json(reply.text), reply

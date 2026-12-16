@@ -10,7 +10,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,16 @@ from ..backends.classical_svd import ClassicalSVDBackend
 from ..core.adaptation.signatures import AnalogicalMatcher, AnalogyMatch, StructuralSignature
 from ..core.cold_sink import ColdSink, SinkRecord, SinkScope, canonical_json
 from ..core.decc import DeccHubRouter, SinkBackedDeccStore
+from .ast_schema import (
+    AstEditSchema,
+    AstHole,
+    InstantiationResult,
+    ProofCarryingMetadata,
+    anti_unify,
+    instantiate_schema,
+    verify_node_assumptions,
+    verify_quotient_export,
+)
 
 __all__ = ["MERGED", "SUPERSEDED", "CoarseGrainReport", "MeraGraph"]
 
@@ -74,9 +84,10 @@ class CoarseGrainReport:
     skipped: str = ""
     analogies: int = 0
     guidance: int = 0
+    ast_schemas: int = 0
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "scale": self.scale,
             "records": self.records,
             "features": self.features,
@@ -88,6 +99,9 @@ class CoarseGrainReport:
             "analogies": self.analogies,
             "guidance": self.guidance,
         }
+        if self.ast_schemas:
+            result["ast_schemas"] = self.ast_schemas
+        return result
 
 
 def _features(record: SinkRecord) -> tuple[str, ...]:
@@ -96,6 +110,29 @@ def _features(record: SinkRecord) -> tuple[str, ...]:
     passed = tuple(sorted(name for name, verdict in gates.items() if verdict == "pass"))
     directive = str(payload.get("directive", ""))
     return tuple([*(f"gate:{name}" for name in passed), f"directive:{directive}"])
+
+
+def _record_diff(record: SinkRecord) -> tuple[str, str] | None:
+    payload = record.payload
+    before = payload.get("before_src", payload.get("before"))
+    after = payload.get("after_src", payload.get("after"))
+    if isinstance(before, str) and isinstance(after, str) and before != after:
+        return before, after
+    edit = payload.get("edit")
+    if isinstance(edit, Mapping):
+        before = edit.get("before_src", edit.get("before"))
+        after = edit.get("after_src", edit.get("after"))
+        if isinstance(before, str) and isinstance(after, str) and before != after:
+            return before, after
+    return None
+
+
+def _feature_cosine(left: SinkRecord, right: SinkRecord) -> float:
+    a = set(_features(left))
+    b = set(_features(right))
+    if not a or not b:
+        return 0.0
+    return len(a & b) / ((len(a) * len(b)) ** 0.5)
 
 
 def _motif_counts(records: Sequence[SinkRecord]) -> tuple[int, int, int, int]:
@@ -640,6 +677,264 @@ class MeraGraph:
             "sequence": sequence,
         }
 
+    # -- guarded AST schemas and proof-carrying promotion -----------------
+    def put_ast_schema(
+        self,
+        schema: AstEditSchema,
+        *,
+        scale: int = 1,
+        eta_cog: float | None = None,
+        signature: StructuralSignature | None = None,
+        quarantined: bool = False,
+        decc_conductance: float = 0.5,
+    ) -> str:
+        payload = {
+            "schema": schema.as_dict(),
+            "support": schema.support,
+            "proof": schema.proof.as_dict() if schema.proof else None,
+            "candidate_only": True,
+            "quarantined": bool(quarantined),
+            "candidate": True,
+            "decc_conductance": 0.0 if quarantined else float(decc_conductance),
+        }
+        return self.put_node(
+            "ast_schema",
+            payload,
+            scale=scale,
+            eta_cog=eta_cog,
+            weight=float(max(1, schema.support)),
+            signature=signature,
+        )
+
+    def promote_ast_schema(
+        self,
+        schema: AstEditSchema,
+        certificate: Any,
+        *,
+        predicate: str,
+        assumptions: Sequence[str],
+        scale: int = 1,
+        eta_cog_gain: float = 0.0,
+        regression_bounds: Mapping[str, Any] | None = None,
+        signature: StructuralSignature | None = None,
+    ) -> str:
+        """Promote only a locally committable certificate and append its audit."""
+
+        from ..verify import can_commit
+
+        if not can_commit(certificate, require_valid_digest=True):
+            from ..verify import TrustBoundaryError
+
+            raise TrustBoundaryError("schema promotion requires a locally committable certificate")
+        proof = ProofCarryingMetadata.from_certificate(
+            certificate,
+            predicate=predicate,
+            assumptions=assumptions,
+            eta_cog_gain=eta_cog_gain,
+            regression_bounds=regression_bounds,
+        )
+        promoted = replace(schema, assumptions=tuple(assumptions), proof=proof)
+        digest = self.put_ast_schema(promoted, scale=scale, eta_cog=eta_cog_gain, signature=signature)
+        self.sink.put(
+            "ast_schema_promotion",
+            {
+                "node_hash": digest,
+                "schema_digest": promoted.digest,
+                "proof": proof.as_dict(),
+                "candidate_only": True,
+            },
+            scale=scale,
+            eta_cog=eta_cog_gain,
+        )
+        return digest
+
+    def ast_schemas(self, *, include_quarantined: bool = False) -> list[tuple[dict[str, Any], AstEditSchema]]:
+        result: list[tuple[dict[str, Any], AstEditSchema]] = []
+        for node in self.nodes(kind="ast_schema"):
+            if node["payload"].get("quarantined") and not include_quarantined:
+                continue
+            raw = node["payload"].get("schema")
+            if isinstance(raw, Mapping):
+                result.append((node, AstEditSchema.from_mapping(raw)))
+        result.sort(key=lambda item: (item[1].support, float(item[0].get("eta_cog") or 0.0)), reverse=True)
+        return result
+
+    def match_ast_schema(
+        self,
+        target_src: str,
+        *,
+        target_types: Mapping[str, Any] | None = None,
+        probe_bindings: Mapping[str, Any] | None = None,
+    ) -> InstantiationResult | None:
+        """Instantiate only a schema whose assumptions re-verify on this repo."""
+
+        candidates: list[tuple[dict[str, Any], AstEditSchema]] = []
+        self.last_schema_rejections: list[dict[str, Any]] = []
+        for node, schema in self.ast_schemas():
+            verdict = verify_node_assumptions(schema, target_src, target_types)
+            if not verdict:
+                self.last_schema_rejections.append(
+                    {"node_hash": node["hash"], "reasons": list(verdict.reasons)}
+                )
+                continue
+            candidates.append((node, schema))
+        if self.use_decc and self._decc_router is not None and candidates:
+            self._decc_router.ensure_arms(
+                [node["hash"] for node, _ in candidates],
+                conductances={
+                    node["hash"]: min(0.95, max(0.1, 0.5 + 0.05 * schema.support))
+                    for node, schema in candidates
+                },
+            )
+            probabilities, _, _ = self._decc_router.probabilities([node["hash"] for node, _ in candidates])
+            candidates.sort(
+                key=lambda item: (probabilities.get(item[0]["hash"], 0.0), item[1].support),
+                reverse=True,
+            )
+        for _node, schema in candidates:
+            instantiated = instantiate_schema(schema, target_src, probe_bindings)
+            if instantiated is not None:
+                return instantiated
+        return None
+
+    def record_ast_schema_outcome(
+        self,
+        node_hash: str,
+        *,
+        ok: bool,
+        reason: str = "",
+        truncation_error: float = 0.0,
+    ) -> dict[str, Any]:
+        """Rank/cancel schema arms by observed verification, never by proof age."""
+
+        if self.use_decc and self._decc_router is not None:
+            self._decc_router.observe(
+                node_hash,
+                reward=1.0 if ok else 0.0,
+                surprise=0.0 if ok else 1.0,
+                truncation_error=truncation_error,
+            )
+        digest = self.sink.put(
+            "ast_schema_outcome",
+            {"node_hash": node_hash, "ok": bool(ok), "reason": reason[:500]},
+            scale=0,
+        )
+        return {"digest": digest, "cancelled": not ok}
+
+    def import_quotient(self, artifact: Mapping[str, Any]) -> str:
+        """Insert a verified quotient into non-executable L1 quarantine."""
+
+        from ..verify import TrustBoundaryError
+
+        verify_quotient_export(artifact)
+        source = artifact.get("source")
+        if not isinstance(source, str):
+            raise TrustBoundaryError("quotient source is missing")
+        holes = tuple(
+            AstHole(
+                key=str(item.get("key", f"hole_{index}")),
+                kind=str(item.get("kind", "target_ast")),
+                node_kind=str(item.get("node_kind", "expr")),
+                values=(),
+                path=tuple(item.get("path", ())),
+            )
+            for index, item in enumerate(artifact.get("holes", ()))
+            if isinstance(item, Mapping)
+        )
+        raw_proof = artifact.get("proof")
+        proof = ProofCarryingMetadata.from_mapping(raw_proof) if isinstance(raw_proof, Mapping) else None
+        total_nodes = len(list(ast.walk(ast.parse(source))))
+        schema = AstEditSchema(
+            template=source,
+            holes=holes,
+            hole_count=len(holes),
+            total_ast_nodes=total_nodes,
+            support=1,
+            assumptions=tuple(str(item) for item in artifact.get("assumptions", ())),
+            proof=proof,
+            metadata={"structural_signature": artifact.get("structural_signature", {})},
+        )
+        node_hash = self.put_ast_schema(schema, scale=1, eta_cog=0.0, quarantined=True, decc_conductance=0.0)
+        if self._decc_router is not None:
+            self._decc_router.quarantine(node_hash)
+        self.sink.put(
+            "ast_schema_quarantine_import",
+            {
+                "node_hash": node_hash,
+                "verification_digest": artifact.get("verification_digest"),
+                "quarantined": True,
+                "decc_conductance": 0.0,
+            },
+            scale=1,
+            eta_cog=0.0,
+        )
+        return node_hash
+
+    def promote_quarantined(
+        self,
+        node_hash: str,
+        certificate: Any,
+        *,
+        target_src: str,
+        target_types: Mapping[str, Any] | None = None,
+    ) -> str | None:
+        """Release L1 quarantine only after local assumptions + V0-V6 pass."""
+
+        from ..verify import TrustBoundaryError, can_commit
+
+        matches = [
+            (node, schema)
+            for node, schema in self.ast_schemas(include_quarantined=True)
+            if node["hash"] == node_hash
+        ]
+        if not matches:
+            raise TrustBoundaryError("quarantined schema is missing")
+        node, schema = matches[0]
+        if not node["payload"].get("quarantined"):
+            raise TrustBoundaryError("schema is not in L1 quarantine")
+        verdict = verify_node_assumptions(schema, target_src, target_types)
+        if not verdict or not can_commit(certificate, require_valid_digest=True):
+            reasons = list(verdict.reasons)
+            if not can_commit(certificate, require_valid_digest=True):
+                reasons.append("local V0-V6 certificate is not committable")
+            self.sink.put(
+                "ast_schema_quarantine_rejected",
+                {"node_hash": node_hash, "reasons": reasons},
+                scale=1,
+                eta_cog=0.0,
+            )
+            return None
+        proof = ProofCarryingMetadata.from_certificate(
+            certificate,
+            predicate=schema.proof.predicate if schema.proof else "can_commit",
+            assumptions=schema.assumptions,
+            eta_cog_gain=schema.proof.eta_cog_gain if schema.proof else 0.0,
+            regression_bounds=schema.proof.regression_bounds if schema.proof else {},
+        )
+        promoted = replace(schema, proof=proof)
+        promoted_hash = self.put_ast_schema(
+            promoted,
+            scale=2,
+            eta_cog=proof.eta_cog_gain,
+            quarantined=False,
+            decc_conductance=0.5,
+        )
+        self.link(node_hash, promoted_hash, "promoted_from", 1.0)
+        if self._decc_router is not None:
+            self._decc_router.unquarantine(promoted_hash, conductance=0.5)
+        self.sink.put(
+            "ast_schema_quarantine_promotion",
+            {
+                "node_hash": node_hash,
+                "promoted_hash": promoted_hash,
+                "proof": proof.as_dict(),
+                "quarantined": False,
+            },
+            scale=2,
+            eta_cog=proof.eta_cog_gain,
+        )
+        return promoted_hash
+
     def coarse_grain(
         self,
         scale: int = 0,
@@ -713,7 +1008,8 @@ class MeraGraph:
         support_total = 0
         analogy_count = 0
         guidance_count = 0
-        for members in buckets.values():
+        schema_count = 0
+        for orthant, members in buckets.items():
             if len(members) < 2:
                 continue
             shared = Counter(feature for member in members for feature in set(_features(member)))
@@ -793,6 +1089,36 @@ class MeraGraph:
                 strategy_hint or str(decomposition["module_cut"]),
                 metadata={**metadata, "guidance": True},
             )
+            diffs = [diff for member in members if (diff := _record_diff(member)) is not None]
+            if (
+                len(diffs) >= 2
+                and min(
+                    (
+                        _feature_cosine(left, right)
+                        for left in members
+                        for right in members
+                        if left is not right
+                    ),
+                    default=0.0,
+                )
+                >= 0.75
+            ):
+                assumption_sets = [set(member.payload.get("assumptions", ())) for member in members]
+                shared_assumptions = sorted(set.intersection(*assumption_sets)) if assumption_sets else []
+                schema = anti_unify(
+                    diffs,
+                    orthant=",".join(str(item) for item in orthant),
+                    assumptions=shared_assumptions,
+                )
+                if schema is not None:
+                    schema_digest = self.put_ast_schema(
+                        schema,
+                        scale=scale + 1,
+                        eta_cog=eta_mean,
+                        signature=signature,
+                    )
+                    self.link(digest, schema_digest, "ast_schema_from", 1.0)
+                    schema_count += 1
             for member in members:
                 self.link(member.hash, digest, "absorbed_by", 1.0 / len(members))
 
@@ -820,6 +1146,7 @@ class MeraGraph:
             spectral_entropy_bits=report.spectral_entropy_bits,
             analogies=analogy_count + guidance_count,
             guidance=guidance_count,
+            ast_schemas=schema_count,
         )
 
     def nodes(

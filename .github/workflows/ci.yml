@@ -81,6 +81,19 @@ jobs:
             native/netron_native/csrc/netron_decc.c \
             native/netron_native/csrc/netron_decc_test.c -lm -o /tmp/netron_decc_test
           /tmp/netron_decc_test
+          gcc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -g -Inative/netron_native/csrc \
+            native/netron_native/csrc/netron_hash.c \
+            native/netron_native/csrc/netron_wp.c \
+            native/netron_native/csrc/netron_wp_test.c -lm -o /tmp/netron_wp_test
+          /tmp/netron_wp_test
+          gcc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -g -Inative/netron_native/csrc \
+            native/netron_native/csrc/netron_decc.c \
+            native/netron_native/csrc/netron_decc_verify.c \
+            native/netron_native/csrc/netron_decc_verify_test.c -lm \
+            -o /tmp/netron_decc_verify_test
+          /tmp/netron_decc_verify_test
 
   native:
     name: native / py${{ matrix.python }} / ${{ matrix.os }}
@@ -158,20 +171,25 @@ jobs:
         run: ruff format --check .
 
   verify:
-    name: optional Z3 verifier
-    runs-on: ubuntu-latest
+    name: verification ladder / py${{ matrix.python }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.12"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
       - name: Install verifier extra
         run: python -m pip install -e ".[dev,verify]"
-      - name: Z3 is importable
-        run: python -c "import z3; s=z3.Solver(); s.add(z3.Bool('x')); assert str(s.check()) == 'sat'"
-      - name: Tests with verifier available
-        run: python -m pytest
+      - name: Z3 and NumPy are importable
+        run: python -c "import numpy, z3; s=z3.Solver(); s.add(z3.Bool('x')); assert str(s.check()) == 'sat'"
+      - name: Verification ladder tests with Z3 available
+        run: python -m pytest tests/test_verify_package.py tests/test_verify_corpus.py tests/test_decc_invariants.py tests/test_physics_oracles.py
 
   package:
     name: package builds

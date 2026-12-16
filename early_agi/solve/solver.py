@@ -23,6 +23,25 @@ REPRODUCER_SOURCE_LIMIT = 16000
 REPRODUCER_SOURCE_FILES = 3
 _TRUNCATED_SOURCE = "\n...[truncated]...\n"
 
+# Rejection stages for MODEL_STEP telemetry
+REJECTION_STAGES = frozenset(
+    {
+        "ACCEPT",
+        "V0",
+        "V1",
+        "V2",
+        "V3",
+        "V4",
+        "V5",
+        "V6",
+        "hunk_error",
+        "format_error",
+        "duplicate_read",
+        "timeout",
+        "pending",
+    }
+)
+
 
 def _bounded_reproducer_sources(localized, source_text, limit=REPRODUCER_SOURCE_LIMIT):
     """Scope reproducer context to explicit files (or top 3) under a hard cap."""
@@ -65,6 +84,59 @@ def _model_observations(observations, attempt_start, limit=20):
     if latest_error is not None and latest_error not in window:
         window = [latest_error, *window[-(limit - 1) :]]
     return window
+
+
+def _observation_delta(observations, cursor, limit=20):
+    """Only append observations produced since the last provider request."""
+    delta = list(observations[cursor:])
+    return delta[-limit:]
+
+
+def _classify_step_error(message):
+    """Map a step/tool failure to one bounded telemetry stage."""
+    lower = str(message).lower()
+    if "already read" in lower or "duplicate_read" in lower:
+        return "duplicate_read"
+    if "timeout" in lower or "timed out" in lower:
+        return "timeout"
+    if "hunk" in lower or "apply" in lower or "search_block" in lower:
+        return "hunk_error"
+    return "format_error"
+
+
+def _attempt_failure_stage(exc):
+    """Stage for otherwise-successful steps in an attempt that rolled back."""
+    lower = str(exc).lower()
+    if "time budget" in lower or "timeout" in lower or "timed out" in lower:
+        return "timeout"
+    if "step budget exhausted" in lower or "two consecutive" in lower:
+        return "format_error"
+    return "V6"
+
+
+def _usage_tokens(usage, key, nested=None):
+    value = usage.get(key) if isinstance(usage, dict) else None
+    if nested and isinstance(value, dict):
+        value = value.get(nested)
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return value if value >= 0 else 0
+
+
+def _finalize_step_records(records, stage):
+    for record in records:
+        if record.get("rejection_stage") == "pending":
+            record["rejection_stage"] = stage
+
+
+def _mark_step_record(record, stage, message=None):
+    """Record the first decisive rejection stage/step error for a model step."""
+    if record["rejection_stage"] == "pending":
+        record["rejection_stage"] = stage
+    if message is not None and record["step_error"] is None:
+        record["step_error"] = message
 
 
 def _request_reproducer(router, context, max_tokens, rejection=None):
@@ -200,6 +272,19 @@ def solve(
                 for p in root.rglob("*.py")
                 if p.name.startswith("test_") or p.name.endswith("_test.py") or p.name == "conftest.py"
             }
+            # Deterministic task/manifest header for Message 1. Sorted relative
+            # paths only: no absolute paths, timestamps, or dict iteration order.
+            manifest = {
+                "editable": sorted(str(name) for name in localized.get("editable_paths", ())),
+                "tests": sorted(before_tests),
+                "explicit": sorted(str(name) for name in localized.get("explicit_paths", ())),
+            }
+            configured_root_cause = getattr(
+                settings,
+                "max_root_cause_chars",
+                getattr(getattr(router, "settings", None), "max_root_cause_chars", 800),
+            )
+            root_cause_limit = min(800, int(configured_root_cause))
             firewall = Firewall(root, localized["editable_paths"])
             baseline = {name: firewall.path(name).read_text() for name in firewall.editable}
             # Explicitly named files may sit outside the editable allowlist; they are
@@ -288,6 +373,8 @@ def solve(
                 }
             recalled = memory.recall(prompt, baseline) if memory else []
             replay_pending = bool(recalled)
+            # Persistent turn state for append-only KV prefix (reset at attempt boundaries)
+            turn_state = None
             for attempt in range(max_attempts + int(replay_pending)):
                 replaying = replay_pending
                 replay_pending = False
@@ -295,175 +382,301 @@ def solve(
                 attempt_observation_start = len(result.observations)
                 checkpoint = sink.put("solve_checkpoint", {"attempt": attempt, "files": attempt_snapshot})
                 done = False
+                capability_failure = False
+                step_records = []
                 if governance:
                     governance.event("EXECUTE_PATCH", attempt=attempt, tier=router.tier)
                 try:
-                    if replaying:
-                        if len(recalled) > max_steps:
-                            raise PolicyError("candidate exceeds step limit")
-                        for hunk in recalled:
-                            replay = tools.apply_hunk(**hunk)
-                            if replay.get("step_error"):
-                                raise PolicyError(replay["step_error"])
-                        done = True
-                        if memory:
-                            memory.event("RECALL_SINK", candidate=True, rollback=False)
+                    try:
+                        if replaying:
+                            if len(recalled) > max_steps:
+                                raise PolicyError("candidate exceeds step limit")
+                            for hunk in recalled:
+                                replay = tools.apply_hunk(**hunk)
+                                if replay.get("step_error"):
+                                    raise PolicyError(replay["step_error"])
+                            done = True
+                            if memory:
+                                memory.event("RECALL_SINK", candidate=True, rollback=False)
 
-                    consecutive_noop = 0
-                    seen_read_windows = set()
-                    capability_failure = False
-                    for _ in range(0 if replaying else max_steps):
-                        if time.monotonic() > deadline:
-                            raise PolicyError("task time budget exceeded")
-                        if not live and (result.requests >= max_requests or result.tokens >= max_tokens):
-                            raise PolicyError("token/request budget exhausted")
-                        if not live:
-                            result.requests += 1
-                        context = {
-                            "prompt": prompt,
-                            "localization": localized,
-                            "observations": _model_observations(
-                                result.observations, attempt_observation_start
-                            ),
-                        }
-                        if baseline_context:
-                            context["baseline"] = baseline_context
-                        if generated_context:
-                            context["generated_reproducer"] = generated_context
-                        response = router.next(context, max_tokens - result.tokens)
-                        usage = response.get("tokens")
-                        if type(usage) is not int or usage < 0:
-                            raise PolicyError("router must declare nonnegative token usage")
-                        if not live:
-                            result.tokens += usage
-                        if result.tokens > max_tokens:
-                            raise PolicyError("token budget exceeded")
-                        step_error = response.get("step_error")
-                        if step_error is not None and not isinstance(step_error, str):
-                            step_error = str(step_error)
-                        if memory:
-                            memory.event(
-                                "MODEL_STEP",
-                                tier=getattr(router, "tier", "script"),
-                                tokens=usage,
-                                step_error=step_error,
-                            )
-                        actions = response.get("actions", [])
-                        if not isinstance(actions, list) or len(actions) > 1:
-                            raise PolicyError("one tool action per step required")
-                        problem = step_error
-                        step_failed = bool(step_error)
-                        if step_error:
-                            # Surface the parse/schema failure to the next prompt so
-                            # consecutive requests are never byte-identical.
-                            result.observations.append({"step_error": step_error})
-                            consecutive_noop += 1
-                        elif not actions and not response.get("done"):
-                            problem = "no-op step: return one tool action or set done true"
-                            result.observations.append({"step_error": problem})
-                            consecutive_noop += 1
-                        else:
-                            if not actions:
-                                consecutive_noop = 0
-                            for action in actions:
-                                name = action.get("tool")
-                                if name not in {
-                                    "read_lines",
-                                    "search_repo",
-                                    "apply_hunk",
-                                    "run_verification",
-                                }:
-                                    raise PolicyError("tool not allowed")
-                                arguments = action.get("arguments", {})
-                                if not isinstance(arguments, dict):
-                                    arguments = {}
-                                if name == "read_lines":
-                                    read_path = arguments.get("path")
-                                    read_start = arguments.get("start", 1)
-                                    read_end = arguments.get("end", 100)
-                                    try:
-                                        read_key = (
-                                            None if read_path is None else str(read_path),
-                                            int(read_start),
-                                            int(read_end),
-                                        )
-                                    except (TypeError, ValueError):
-                                        read_key = (read_path, read_start, read_end)
-                                    if read_key in seen_read_windows:
-                                        problem = (
-                                            f"already read {read_path}:{read_start}-{read_end} in this attempt; "
-                                            "inspect another file or apply_hunk"
-                                        )
-                                        result.observations.append({"step_error": problem})
-                                        step_failed = True
-                                        consecutive_noop += 1
-                                        continue
-                                try:
-                                    observation = getattr(tools, name)(**arguments)
-                                except (TypeError, KeyError) as exc:
-                                    if not live:
-                                        raise
-                                    observation = {
-                                        "step_error": f"invalid tool arguments: {type(exc).__name__}"
-                                    }
-                                entry = {"tool": name, "result": observation}
-                                if name == "read_lines" and isinstance(observation, str):
-                                    entry.update(
-                                        path=read_path,
-                                        start=read_start,
-                                        end=read_end,
+                        consecutive_noop = 0
+                        seen_read_windows = set()
+                        turn_state = None
+                        observation_cursor = attempt_observation_start
+                        # Reset turn state at attempt boundary (after rollback).
+                        # Message 0/1 stay byte-identical across attempts.
+                        if live and hasattr(router, "_build_initial_messages"):
+                            initial_context = {
+                                "prompt": prompt,
+                                "localization": localized,
+                                "manifest": manifest,
+                                "probe": {
+                                    "mode": result.verification_mode,
+                                    "targets": sorted(targets),
+                                },
+                                "observations": [],
+                            }
+                            if baseline_context:
+                                initial_context["baseline"] = baseline_context
+                            if generated_context:
+                                initial_context["generated_reproducer"] = generated_context
+                            turn_state = router._build_initial_messages(initial_context, False)
+                            # Prior-attempt feedback is appended exactly once, never
+                            # re-sent on every step of the new attempt.
+                            history = _model_observations(result.observations, attempt_observation_start)
+                            if history:
+                                turn_state.append_user(
+                                    json.dumps(
+                                        {"observations": history},
+                                        default=str,
+                                        sort_keys=True,
+                                        separators=(",", ":"),
                                     )
-                                    seen_read_windows.add(read_key)
-                                result.observations.append(entry)
-                                if isinstance(observation, dict) and observation.get("step_error"):
-                                    # Recoverable tool miss (for example a hunk that
-                                    # does not match); feed it back but count it.
-                                    problem = observation["step_error"]
-                                    step_failed = True
+                                )
+                                observation_cursor = len(result.observations)
+                        for step_index in range(0 if replaying else max_steps):
+                            if time.monotonic() > deadline:
+                                raise PolicyError("task time budget exceeded")
+                            if not live and (result.requests >= max_requests or result.tokens >= max_tokens):
+                                raise PolicyError("token/request budget exhausted")
+                            if not live:
+                                result.requests += 1
+                            context = {
+                                "prompt": prompt,
+                                "localization": localized,
+                                "manifest": manifest,
+                                "probe": {
+                                    "mode": result.verification_mode,
+                                    "targets": sorted(targets),
+                                },
+                                "observations": _model_observations(
+                                    result.observations, attempt_observation_start
+                                ),
+                            }
+                            if baseline_context:
+                                context["baseline"] = baseline_context
+                            if generated_context:
+                                context["generated_reproducer"] = generated_context
+                            if live and turn_state is not None:
+                                # Append only new observation deltas: the prompt is
+                                # an append-only extension of the same KV prefix.
+                                delta = _observation_delta(result.observations, observation_cursor)
+                                if delta:
+                                    turn_state.append_user(
+                                        json.dumps(
+                                            {"observations": delta},
+                                            default=str,
+                                            sort_keys=True,
+                                            separators=(",", ":"),
+                                        )
+                                    )
+                                    observation_cursor = len(result.observations)
+                                response = router.request_with_turn_state(
+                                    turn_state, max_tokens - result.tokens
+                                )
+                            else:
+                                response = router.next(context, max_tokens - result.tokens)
+                            if isinstance(response, dict):
+                                prefix_sha256 = response.get("prefix_sha256", "")
+                                usage = response.get("tokens", 0)
+                                step_error = response.get("step_error")
+                                actions = response.get("actions", [])
+                                root_cause = response.get("root_cause", "")
+                                response_usage = response.get("usage")
+                                messages_json = response.get("messages_json", "")
+                                model = response.get("model") or getattr(router, "tier", "script")
+                            else:
+                                prefix_sha256 = ""
+                                usage = 0
+                                step_error = "response must be an object"
+                                actions = []
+                                root_cause = ""
+                                response_usage = {}
+                                messages_json = ""
+                                model = getattr(router, "tier", "script")
+                            if type(usage) is not int or usage < 0:
+                                raise PolicyError("router must declare nonnegative token usage")
+                            if not live:
+                                result.tokens += usage
+                            else:
+                                result.tokens = router.accounting.tokens
+                                result.requests = router.accounting.requests
+                            if result.tokens > max_tokens:
+                                raise PolicyError("token budget exceeded")
+                            if step_error is not None and not isinstance(step_error, str):
+                                step_error = str(step_error)
+                            if not isinstance(root_cause, str):
+                                root_cause = str(root_cause)
+                            root_cause = root_cause[:root_cause_limit]
+                            if not isinstance(actions, list):
+                                actions = []
+                                step_error = step_error or "malformed tool actions"
+                            if not isinstance(messages_json, str):
+                                messages_json = ""
+                            usage_dict = response_usage if isinstance(response_usage, dict) else {}
+                            action_json = json.dumps(
+                                {
+                                    "root_cause": root_cause,
+                                    "actions": actions,
+                                    "done": bool(response.get("done")),
+                                },
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            )
+                            record = {
+                                "tier": getattr(router, "tier", "script"),
+                                "tokens": usage,
+                                "step_error": None,
+                                "prefix_sha256": prefix_sha256,
+                                "messages_json": messages_json,
+                                "root_cause": root_cause,
+                                "action_json": action_json,
+                                "prompt_tokens": _usage_tokens(usage_dict, "prompt_tokens"),
+                                "cached_tokens": _usage_tokens(
+                                    usage_dict, "prompt_tokens_details", "cached_tokens"
+                                ),
+                                "completion_tokens": _usage_tokens(usage_dict, "completion_tokens"),
+                                "reasoning_tokens": _usage_tokens(
+                                    usage_dict, "completion_tokens_details", "reasoning_tokens"
+                                ),
+                                "model": str(model),
+                                "attempt": attempt,
+                                "step": step_index,
+                                "rejection_stage": "pending",
+                            }
+
+                            problem = step_error
+                            step_failed = bool(step_error)
+                            try:
+                                if step_error:
+                                    # Surface the parse/schema failure to the next prompt
+                                    # so consecutive requests are never byte-identical.
+                                    _mark_step_record(record, _classify_step_error(step_error), step_error)
+                                    result.observations.append({"step_error": step_error})
+                                    consecutive_noop += 1
+                                elif not actions and not response.get("done"):
+                                    problem = "no-op step: return one tool action or set done true"
+                                    _mark_step_record(record, "format_error", problem)
+                                    result.observations.append({"step_error": problem})
                                     consecutive_noop += 1
                                 else:
-                                    consecutive_noop = 0
-                        # Two failures in a row without progress abort the attempt;
-                        # the rollback path escalates the Gauge coordinate.
-                        if consecutive_noop >= 2:
-                            capability_failure = True
-                            raise PolicyError(f"two consecutive malformed/no-op steps: {problem}")
-                        if response.get("done") and not step_failed:
-                            done = True
-                            break
-                    if not done:
-                        raise PolicyError("step budget exhausted")
-                    contract.verify_frozen(root)
-                    if any(
-                        not (root / n).exists() or (root / n).read_bytes() != content
-                        for n, content in before_tests.items()
-                    ):
-                        raise PolicyError("pre-existing test changed")
-                    if time.monotonic() > deadline:
-                        raise PolicyError("task time budget exceeded")
-                    tools.timeout = min(timeout_s, max(0.01, deadline - time.monotonic()))
-                    verification = tools.run_verification(targets)
-                    result.observations.append({"tool": "final_pytest", "result": verification})
-                    if memory:
-                        memory.event(
-                            "VERIFY",
-                            gates={"tests_passing": "pass" if verification.get("passed") else "fail"},
-                        )
-                    contract.verify_frozen(root)
-                    if (
-                        verification.get("verification_mode") != "pytest_full"
-                        or verification.get("passed") is not True
-                    ):
-                        raise PolicyError("candidate failed full pytest verification")
-                    after = {name: firewall.path(name).read_text() for name in baseline}
-                    # Include generated test in emitted diff and explicit apply.
-                    initial = dict(baseline)
-                    after.update({n: (root / n).read_text() for n in generated})
-                    result.diff = check_diff(initial, after, max_diff_lines)
-                    if not result.diff:
-                        raise PolicyError("no-op patch")
-                    result.success = True
-                    break
+                                    if not actions:
+                                        consecutive_noop = 0
+                                    for action in actions:
+                                        name = action.get("tool")
+                                        if name not in {
+                                            "read_lines",
+                                            "search_repo",
+                                            "apply_hunk",
+                                            "run_verification",
+                                        }:
+                                            _mark_step_record(record, "format_error", "tool not allowed")
+                                            raise PolicyError("tool not allowed")
+                                        arguments = action.get("arguments", {})
+                                        if not isinstance(arguments, dict):
+                                            arguments = {}
+                                        if name == "read_lines":
+                                            read_path = arguments.get("path")
+                                            read_start = arguments.get("start", 1)
+                                            read_end = arguments.get("end", 100)
+                                            try:
+                                                read_key = (
+                                                    None if read_path is None else str(read_path),
+                                                    int(read_start),
+                                                    int(read_end),
+                                                )
+                                            except (TypeError, ValueError):
+                                                read_key = (read_path, read_start, read_end)
+                                            if read_key in seen_read_windows:
+                                                problem = (
+                                                    f"already read {read_path}:{read_start}-{read_end} "
+                                                    "in this attempt; inspect another file or apply_hunk"
+                                                )
+                                                _mark_step_record(record, "duplicate_read", problem)
+                                                result.observations.append({"step_error": problem})
+                                                step_failed = True
+                                                consecutive_noop += 1
+                                                continue
+                                        try:
+                                            observation = getattr(tools, name)(**arguments)
+                                        except (TypeError, KeyError) as exc:
+                                            if not live:
+                                                raise
+                                            observation = {
+                                                "step_error": (
+                                                    f"invalid tool arguments: {type(exc).__name__}"
+                                                )
+                                            }
+                                        entry = {"tool": name, "result": observation}
+                                        if name == "read_lines" and isinstance(observation, str):
+                                            entry.update(
+                                                path=read_path,
+                                                start=read_start,
+                                                end=read_end,
+                                            )
+                                            seen_read_windows.add(read_key)
+                                        result.observations.append(entry)
+                                        if isinstance(observation, dict) and observation.get("step_error"):
+                                            # Recoverable tool miss (for example a hunk that
+                                            # does not match); feed it back but count it.
+                                            problem = observation["step_error"]
+                                            _mark_step_record(record, _classify_step_error(problem), problem)
+                                            step_failed = True
+                                            consecutive_noop += 1
+                                        else:
+                                            consecutive_noop = 0
+                            finally:
+                                step_records.append(record)
+                            # Two failures in a row without progress abort the attempt;
+                            # the rollback path escalates the Gauge coordinate.
+                            if consecutive_noop >= 2:
+                                capability_failure = True
+                                raise PolicyError(f"two consecutive malformed/no-op steps: {problem}")
+                            if response.get("done") and not step_failed:
+                                done = True
+                                break
+                        if not done:
+                            raise PolicyError("step budget exhausted")
+                        contract.verify_frozen(root)
+                        if any(
+                            not (root / n).exists() or (root / n).read_bytes() != content
+                            for n, content in before_tests.items()
+                        ):
+                            raise PolicyError("pre-existing test changed")
+                        if time.monotonic() > deadline:
+                            raise PolicyError("task time budget exceeded")
+                        tools.timeout = min(timeout_s, max(0.01, deadline - time.monotonic()))
+                        verification = tools.run_verification(targets)
+                        result.observations.append({"tool": "final_pytest", "result": verification})
+                        if memory:
+                            memory.event(
+                                "VERIFY",
+                                gates={"tests_passing": "pass" if verification.get("passed") else "fail"},
+                            )
+                        contract.verify_frozen(root)
+                        if (
+                            verification.get("verification_mode") != "pytest_full"
+                            or verification.get("passed") is not True
+                        ):
+                            raise PolicyError("candidate failed full pytest verification")
+                        after = {name: firewall.path(name).read_text() for name in baseline}
+                        # Include generated test in emitted diff and explicit apply.
+                        initial = dict(baseline)
+                        after.update({n: (root / n).read_text() for n in generated})
+                        result.diff = check_diff(initial, after, max_diff_lines)
+                        if not result.diff:
+                            raise PolicyError("no-op patch")
+                        # ACCEPT is only emitted after full verification succeeds.
+                        _finalize_step_records(step_records, "ACCEPT")
+                        result.success = True
+                        break
+                    except (PolicyError, SyntaxError, ValueError, OSError, TypeError) as exc:
+                        _finalize_step_records(step_records, _attempt_failure_stage(exc))
+                        raise
+                    finally:
+                        if memory:
+                            for step_record in step_records:
+                                memory.event("MODEL_STEP", **step_record)
                 except (PolicyError, SyntaxError, ValueError, OSError, TypeError) as exc:
                     result.rollbacks += 1
                     result.observations.append({"error": str(exc)})
@@ -564,6 +777,20 @@ def main(argv=None):
         default=None,
         help="adaptation/routing mode (default: EARLY_AGI_LEARNING_MODE / EARLY_AGI_MODE or legacy)",
     )
+    structured = parser.add_mutually_exclusive_group()
+    structured.add_argument(
+        "--structured-output",
+        dest="structured_output",
+        action="store_true",
+        default=None,
+        help="request response_format json_schema (fallback only on HTTP 400/422)",
+    )
+    structured.add_argument(
+        "--no-structured-output",
+        dest="structured_output",
+        action="store_false",
+        help="use the text/XML/tool_calls parser without response_format",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     from dataclasses import replace
@@ -575,6 +802,8 @@ def main(argv=None):
     if args.learning_mode is not None:
         cli_settings = replace(cli_settings, learning_mode=args.learning_mode)
         cli_settings.validate()
+    if args.structured_output is not None:
+        cli_settings = replace(cli_settings, structured_output=args.structured_output)
     directive_pool = None
     repo = Path(args.repo)
     if repo.is_symlink() or not repo.is_dir():
@@ -632,7 +861,7 @@ def main(argv=None):
                 ],
                 directive_pool=directive_pool,
             )
-            router = LiveAdapter(dual, ledger)
+            router = LiveAdapter(dual, ledger, settings=cli_settings)
         except (ValueError, OSError) as exc:
             if directive_pool is not None:
                 directive_pool.close()

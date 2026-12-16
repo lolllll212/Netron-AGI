@@ -145,9 +145,10 @@ class SynthesisResult:
     replay: dict[str, Any] = field(default_factory=dict)
     registered: bool = False
     promoted: bool = False
+    proof: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "name": self.name,
             "source": self.source,
             "accepted": self.accepted,
@@ -160,3 +161,6 @@ class SynthesisResult:
             "replay": dict(self.replay),
             "artifact": self.artifact.as_dict(),
         }
+        if self.proof is not None:
+            result["proof"] = dict(self.proof)
+        return result
