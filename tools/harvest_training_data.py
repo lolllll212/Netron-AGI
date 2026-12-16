@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -149,6 +150,274 @@ class ReplayScenario:
     steps: tuple[dict[str, Any], ...]
     model_fast: str = "replay-fast"
     model_deep: str = "replay-deep"
+
+
+@dataclass(frozen=True, slots=True)
+class SiblingProfile:
+    """Model/temperature assignment for one sibling solve."""
+
+    sibling: int
+    role: str
+    primary_model: str
+    escalation_model: str
+    temperature: float
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "primary_model": self.primary_model,
+            "escalation_model": self.escalation_model,
+            "temperature": self.temperature,
+        }
+
+
+_DEFAULT_TEMPERATURE = 0.7
+_REPLAY_FAST_MODEL = "replay-fast"
+_REPLAY_DEEP_MODEL = "replay-deep"
+
+
+def parse_temperature_ramp(raw: Any) -> tuple[float, ...]:
+    """Parse comma/space-separated temperatures or a sequence of floats."""
+
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        pieces = [piece for piece in re.split(r"[,\s]+", raw.strip()) if piece]
+    elif isinstance(raw, Sequence):
+        pieces = list(raw)
+    else:
+        pieces = [raw]
+    if not pieces:
+        raise ValueError("temperature ramp must contain at least one value")
+    values: list[float] = []
+    for piece in pieces:
+        try:
+            value = float(piece)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid temperature value: {piece!r}") from exc
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"temperature must be finite and non-negative, got {piece!r}")
+        values.append(value)
+    return tuple(values)
+
+
+def _temperature_ramp_from_args(args: argparse.Namespace) -> tuple[float, ...]:
+    raw_ramp = getattr(args, "temperature_ramp", None)
+    raw_temperature = getattr(args, "temperature", None)
+    if raw_ramp is not None and raw_temperature is not None:
+        raise ValueError("--temperature and --temperature-ramp are mutually exclusive")
+    if raw_ramp is not None:
+        return parse_temperature_ramp(raw_ramp)
+    if raw_temperature is not None:
+        return parse_temperature_ramp([raw_temperature])
+    return (_DEFAULT_TEMPERATURE,)
+
+
+def build_sibling_profiles(
+    *,
+    siblings: int,
+    teacher_siblings: int,
+    fast_model: str,
+    deep_model: str,
+    teacher_model: str | None,
+    temperature_ramp: Sequence[float] | str = (_DEFAULT_TEMPERATURE,),
+) -> tuple[SiblingProfile, ...]:
+    """Assign teacher/fast roles and cycled temperatures to siblings."""
+
+    if not isinstance(siblings, int) or siblings < 1:
+        raise ValueError("siblings must be a positive integer")
+    if not isinstance(teacher_siblings, int) or teacher_siblings < 0:
+        raise ValueError("teacher-siblings must be a non-negative integer")
+    if teacher_siblings >= siblings:
+        raise ValueError("--teacher-siblings must be less than --siblings so at least one fast sibling runs")
+    if not fast_model or not deep_model:
+        raise ValueError("fast and deep model names are required for sibling profiles")
+    if teacher_siblings > 0 and (not teacher_model or not str(teacher_model).strip()):
+        raise ValueError("--teacher-model is required when --teacher-siblings > 0")
+    ramp = parse_temperature_ramp(temperature_ramp)
+    if not ramp:
+        raise ValueError("temperature ramp must contain at least one value")
+    profiles: list[SiblingProfile] = []
+    for index in range(siblings):
+        role = "teacher" if index < teacher_siblings else "fast"
+        if role == "teacher":
+            primary = escalation = str(teacher_model)
+        else:
+            primary, escalation = str(fast_model), str(deep_model)
+        profiles.append(
+            SiblingProfile(
+                sibling=index,
+                role=role,
+                primary_model=primary,
+                escalation_model=escalation,
+                temperature=ramp[index % len(ramp)],
+            )
+        )
+    return tuple(profiles)
+
+
+def validate_pricing_coverage(
+    pricing: Mapping[str, Any] | None,
+    active_models: Sequence[str],
+    *,
+    max_cost_usd: float | None = None,
+) -> None:
+    """Fail closed when provided pricing or a cost cap omits an active model."""
+
+    if pricing is None:
+        pricing = {}
+    if not isinstance(pricing, Mapping):
+        raise ValueError("pricing must be an object mapping model IDs to rates")
+    models = tuple(dict.fromkeys(str(model) for model in active_models if str(model)))
+    missing = [model for model in models if model not in pricing]
+    if pricing and missing:
+        raise ValueError(f"pricing is missing active model(s): {', '.join(missing)}")
+    if max_cost_usd is not None and (not pricing or missing):
+        raise ValueError(
+            "--max-cost-usd requires explicit pricing for all active models"
+            + (f": missing {', '.join(missing)}" if missing else "")
+        )
+
+
+def _resolve_profiles(
+    args: argparse.Namespace,
+    *,
+    fast_model: str,
+    deep_model: str,
+    teacher_model: str | None = None,
+    ramp_override: Sequence[float] | str | None = None,
+) -> tuple[tuple[SiblingProfile, ...], tuple[float, ...], int, str | None]:
+    siblings = int(args.siblings)
+    teacher_siblings = int(getattr(args, "teacher_siblings", 0) or 0)
+    ramp = (
+        parse_temperature_ramp(ramp_override)
+        if ramp_override is not None
+        else _temperature_ramp_from_args(args)
+    )
+    profiles = build_sibling_profiles(
+        siblings=siblings,
+        teacher_siblings=teacher_siblings,
+        fast_model=fast_model,
+        deep_model=deep_model,
+        teacher_model=teacher_model,
+        temperature_ramp=ramp,
+    )
+    return profiles, ramp, teacher_siblings, teacher_model
+
+
+def _nonnegative_int(value: Any) -> int:
+    if type(value) is int and value >= 0:
+        return value
+    return 0
+
+
+def summarize_usage(entries: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate provider usage records (including cached-token hit rate)."""
+
+    prompt_tokens = 0
+    cached_tokens = 0
+    completion_tokens = 0
+    by_model: dict[str, dict[str, int]] = {}
+    for entry in entries:
+        model = str(entry.get("model") or "unknown")
+        raw = entry.get("usage")
+        usage = raw if isinstance(raw, Mapping) else {}
+        prompt = _nonnegative_int(usage.get("prompt_tokens"))
+        completion = _nonnegative_int(usage.get("completion_tokens"))
+        details = usage.get("prompt_tokens_details")
+        cached = _nonnegative_int(details.get("cached_tokens") if isinstance(details, Mapping) else 0)
+        cached = min(cached, prompt)
+        prompt_tokens += prompt
+        completion_tokens += completion
+        cached_tokens += cached
+        bucket = by_model.setdefault(
+            model,
+            {
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+        )
+        bucket["prompt_tokens"] += prompt
+        bucket["cached_tokens"] += cached
+        bucket["completion_tokens"] += completion
+        bucket["total_tokens"] += prompt + completion
+    for bucket in by_model.values():
+        bucket["cached_hit_rate"] = (
+            bucket["cached_tokens"] / bucket["prompt_tokens"] if bucket["prompt_tokens"] else 0.0
+        )
+    return {
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "cached_hit_rate": cached_tokens / prompt_tokens if prompt_tokens else 0.0,
+        "by_model": by_model,
+    }
+
+
+def aggregate_sibling_usage(siblings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-sibling usage summaries and fail-closed costs."""
+
+    prompt_tokens = 0
+    cached_tokens = 0
+    completion_tokens = 0
+    requests = 0
+    by_model: dict[str, dict[str, Any]] = {}
+    all_costs_known = bool(siblings)
+    known_cost_subtotal = 0.0
+    for entry in siblings:
+        usage = entry.get("usage")
+        summary = usage if isinstance(usage, Mapping) else {}
+        prompt_tokens += _nonnegative_int(summary.get("prompt_tokens"))
+        cached_tokens += _nonnegative_int(summary.get("cached_tokens"))
+        completion_tokens += _nonnegative_int(summary.get("completion_tokens"))
+        requests += _nonnegative_int(entry.get("requests"))
+        entry_by_model = summary.get("by_model")
+        if isinstance(entry_by_model, Mapping):
+            for model, raw in entry_by_model.items():
+                if not isinstance(raw, Mapping):
+                    continue
+                bucket = by_model.setdefault(
+                    str(model),
+                    {
+                        "prompt_tokens": 0,
+                        "cached_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                    },
+                )
+                bucket["prompt_tokens"] += _nonnegative_int(raw.get("prompt_tokens"))
+                bucket["cached_tokens"] += _nonnegative_int(raw.get("cached_tokens"))
+                bucket["completion_tokens"] += _nonnegative_int(raw.get("completion_tokens"))
+                bucket["total_tokens"] += _nonnegative_int(raw.get("total_tokens"))
+        cost = entry.get("cost_usd")
+        if (
+            entry.get("cost_status") == "known"
+            and isinstance(cost, (int, float))
+            and not isinstance(cost, bool)
+        ):
+            known_cost_subtotal += float(cost)
+        else:
+            all_costs_known = False
+    for bucket in by_model.values():
+        bucket["cached_hit_rate"] = (
+            bucket["cached_tokens"] / bucket["prompt_tokens"] if bucket["prompt_tokens"] else 0.0
+        )
+    return {
+        "siblings": len(siblings),
+        "requests": requests,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "cached_hit_rate": cached_tokens / prompt_tokens if prompt_tokens else 0.0,
+        "cost_usd": round(known_cost_subtotal, 8) if all_costs_known else None,
+        "cost_status": "known" if all_costs_known else "unknown",
+        "known_cost_subtotal_usd": round(known_cost_subtotal, 8),
+        "by_model": by_model,
+    }
 
 
 _PYTEST_TIMING = re.compile(r"\bin \d+(?:\.\d+)?s\b")
@@ -551,11 +820,12 @@ def load_real_tasks(
     manifest_path: str | Path,
     *,
     holdout_families: Sequence[str],
+    include_holdout_tasks: bool = False,
 ) -> tuple[list[HarvestTask], Counter[str], list[str]]:
     """Load real-slice manifest tasks, excluding all holdout repo families."""
 
     families = {str(name).strip().lower() for name in holdout_families if str(name).strip()}
-    if not families:
+    if not families and not include_holdout_tasks:
         raise ValueError("at least one --holdout-family is required when harvesting real slices")
     entries = _read_json_manifest(Path(manifest_path))
     tasks: list[HarvestTask] = []
@@ -568,9 +838,12 @@ def load_real_tasks(
             raise ValueError(f"real slice {task_id!r} requires a repo_family")
         family = raw_family.strip()
         if family.lower() in families:
-            stats["holdout_excluded"] += 1
-            held_out_ids.append(task_id)
-            continue
+            if include_holdout_tasks:
+                stats["holdout_included"] += 1
+            else:
+                stats["holdout_excluded"] += 1
+                held_out_ids.append(task_id)
+                continue
         prompt = entry.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError(f"real slice {task_id!r} requires a prompt")
@@ -634,15 +907,15 @@ def load_real_tasks(
     return tasks, stats, held_out_ids
 
 
-def _candidate_for_sibling(task: HarvestTask, sibling: int) -> HarvestCandidate:
+def _fixed_candidate(task: HarvestTask, fix_index: int) -> HarvestCandidate:
     if not task.candidates:
         raise ValueError(f"task {task.id!r} has no replay candidates")
-    fix_index = int(task.metadata.get("fix_index", 0))
     if not 0 <= fix_index < len(task.candidates):
         raise ValueError(f"task {task.id!r} has invalid fix_index {fix_index}")
-    fixed = task.candidates[fix_index]
-    if sibling == 0:
-        return fixed
+    return task.candidates[fix_index]
+
+
+def _wrong_candidates(task: HarvestTask, fix_index: int, fixed: HarvestCandidate) -> list[HarvestCandidate]:
     wrong: list[HarvestCandidate] = []
     seen_edits: set[tuple[tuple[str, str], ...]] = {fixed.edits}
     for index, candidate in enumerate(task.candidates):
@@ -650,13 +923,45 @@ def _candidate_for_sibling(task: HarvestTask, sibling: int) -> HarvestCandidate:
             continue
         seen_edits.add(candidate.edits)
         wrong.append(candidate)
+    return wrong
+
+
+def _candidate_for_sibling(task: HarvestTask, sibling: int) -> HarvestCandidate:
+    fix_index = int(task.metadata.get("fix_index", 0))
+    fixed = _fixed_candidate(task, fix_index)
+    if sibling == 0:
+        return fixed
+    wrong = _wrong_candidates(task, fix_index, fixed)
     if not wrong:
         return fixed
     return wrong[(sibling - 1) % len(wrong)]
 
 
-def _build_replay_scenario(task: HarvestTask, sibling: int) -> ReplayScenario:
-    candidate = _candidate_for_sibling(task, sibling)
+def _candidate_for_replay_role(
+    task: HarvestTask,
+    sibling: int,
+    *,
+    fixed_candidate: bool | None,
+) -> HarvestCandidate:
+    if fixed_candidate is None:
+        return _candidate_for_sibling(task, sibling)
+    fix_index = int(task.metadata.get("fix_index", 0))
+    fixed = _fixed_candidate(task, fix_index)
+    if fixed_candidate:
+        return fixed
+    wrong = _wrong_candidates(task, fix_index, fixed)
+    if not wrong:
+        return fixed
+    return wrong[sibling % len(wrong)]
+
+
+def _build_replay_scenario(
+    task: HarvestTask,
+    sibling: int,
+    *,
+    fixed_candidate: bool | None = None,
+) -> ReplayScenario:
+    candidate = _candidate_for_replay_role(task, sibling, fixed_candidate=fixed_candidate)
     contents = {path: task.text_file(path) for path, _ in task.files}
     steps: list[dict[str, Any]] = []
     for index, (path, replacement) in enumerate(candidate.edits):
@@ -688,10 +993,17 @@ def _build_replay_scenario(task: HarvestTask, sibling: int) -> ReplayScenario:
 class _ReplayClient:
     """In-memory chat client producing deterministic tool-action JSON."""
 
-    def __init__(self, model: str, steps: Sequence[Mapping[str, Any]]) -> None:
+    def __init__(
+        self,
+        model: str,
+        steps: Sequence[Mapping[str, Any]],
+        *,
+        temperature: float = _DEFAULT_TEMPERATURE,
+    ) -> None:
         self.model = model
         self.steps = tuple(dict(step) for step in steps)
         self.max_retries = 0
+        self.temperature = float(temperature)
         self.calls = 0
 
     def chat(self, messages: Sequence[Mapping[str, Any]], **kwargs: Any) -> LLMReply:
@@ -761,14 +1073,33 @@ def _resolve_live_settings(args: argparse.Namespace) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError("pricing file must be a JSON object keyed by model ID")
         pricing = raw
-    temperature = args.temperature if args.temperature is not None else 0.7
+    profiles, ramp, teacher_siblings, teacher_model = _resolve_profiles(
+        args,
+        fast_model=fast_model,
+        deep_model=deep_model,
+        teacher_model=getattr(args, "teacher_model", None),
+    )
+    active_models = tuple(
+        dict.fromkeys(
+            model for profile in profiles for model in (profile.primary_model, profile.escalation_model)
+        )
+    )
+    validate_pricing_coverage(
+        pricing,
+        active_models,
+        max_cost_usd=getattr(args, "max_cost_usd", None),
+    )
     return {
         "base_url": base_url,
         "api_key": api_key,
         "fast_model": fast_model,
         "deep_model": deep_model,
+        "teacher_model": teacher_model,
+        "teacher_siblings": teacher_siblings,
+        "temperature_ramp": list(ramp),
+        "profiles": profiles,
         "pricing": pricing,
-        "temperature": float(temperature),
+        "temperature": float(profiles[0].temperature),
     }
 
 
@@ -776,20 +1107,29 @@ def _build_live_router(
     args: argparse.Namespace,
     live: Mapping[str, Any],
     *,
+    profile: SiblingProfile | None = None,
     max_tokens: int,
     max_requests: int,
     max_cost_usd: float | None,
     structured_output: bool,
     max_root_cause_chars: int,
 ) -> tuple[LiveAdapter, Settings]:
+    if profile is None:
+        profile = SiblingProfile(
+            sibling=0,
+            role="fast",
+            primary_model=str(live["fast_model"]),
+            escalation_model=str(live["deep_model"]),
+            temperature=float(live.get("temperature", _DEFAULT_TEMPERATURE)),
+        )
     settings = Settings(
         base_url=str(live["base_url"]),
         api_key=str(live["api_key"]),
-        fast_model=str(live["fast_model"]),
-        deep_model=str(live["deep_model"]),
+        fast_model=profile.primary_model,
+        deep_model=profile.escalation_model,
         timeout_s=float(args.timeout),
         max_retries=0,
-        temperature=float(live["temperature"]),
+        temperature=profile.temperature,
         structured_output=structured_output,
         max_root_cause_chars=max_root_cause_chars,
     )
@@ -798,25 +1138,26 @@ def _build_live_router(
         "api_key": settings.api_key,
         "timeout": settings.timeout_s,
         "max_retries": 0,
-        "temperature": settings.temperature,
+        "temperature": profile.temperature,
     }
     if "integrate.api.nvidia.com" in settings.base_url:
         from early_agi.llm.pacing import RequestPacer
 
         pacer = RequestPacer(40)
         client_kwargs["pacer"] = pacer
-    fast = OpenAICompatibleClient(settings.fast_model, **client_kwargs)
-    deep = OpenAICompatibleClient(settings.deep_model, **client_kwargs)
+    fast = OpenAICompatibleClient(profile.primary_model, **client_kwargs)
+    deep = OpenAICompatibleClient(profile.escalation_model, **client_kwargs)
     if "integrate.api.nvidia.com" in settings.base_url:
         pacer = client_kwargs.get("pacer")
         if pacer is not None:
             fast.pacer = pacer
             deep.pacer = pacer
+    models = tuple(dict.fromkeys((profile.primary_model, profile.escalation_model)))
     accounting = Accounting(
-        (settings.fast_model, settings.deep_model),
+        models,
         max_tokens,
         max_requests,
-        dict(live["pricing"]),
+        dict(live.get("pricing") or {}),
         max_cost_usd,
     )
     dual = DualTierRouter(fast, deep)
@@ -827,24 +1168,35 @@ def _build_replay_router(
     task: HarvestTask,
     sibling: int,
     *,
+    profile: SiblingProfile | None = None,
+    fixed_candidate: bool | None = None,
     max_tokens: int,
     max_requests: int,
     structured_output: bool,
     max_root_cause_chars: int,
 ) -> tuple[LiveAdapter, Settings, str]:
-    scenario = _build_replay_scenario(task, sibling)
-    fast = _ReplayClient(scenario.model_fast, scenario.steps)
-    deep = _ReplayClient(scenario.model_deep, scenario.steps)
-    accounting = Accounting(
-        (scenario.model_fast, scenario.model_deep),
-        max_tokens,
-        max_requests,
-        {
-            scenario.model_fast: {"input": 0.0, "cached_input": 0.0, "output": 0.0},
-            scenario.model_deep: {"input": 0.0, "cached_input": 0.0, "output": 0.0},
-        },
-    )
+    if profile is None:
+        profile = SiblingProfile(
+            sibling=sibling,
+            role="fast",
+            primary_model=_REPLAY_FAST_MODEL,
+            escalation_model=_REPLAY_DEEP_MODEL,
+            temperature=_DEFAULT_TEMPERATURE,
+        )
+        if fixed_candidate is None:
+            fixed_candidate = sibling == 0
+    elif fixed_candidate is None:
+        fixed_candidate = profile.role == "teacher"
+    scenario = _build_replay_scenario(task, sibling, fixed_candidate=fixed_candidate)
+    fast = _ReplayClient(profile.primary_model, scenario.steps, temperature=profile.temperature)
+    deep = _ReplayClient(profile.escalation_model, scenario.steps, temperature=profile.temperature)
+    models = tuple(dict.fromkeys((profile.primary_model, profile.escalation_model)))
+    pricing = {model: {"input": 0.0, "cached_input": 0.0, "output": 0.0} for model in models}
+    accounting = Accounting(models, max_tokens, max_requests, pricing)
     settings = Settings(
+        fast_model=profile.primary_model,
+        deep_model=profile.escalation_model,
+        temperature=profile.temperature,
         structured_output=structured_output,
         max_root_cause_chars=max_root_cause_chars,
     )
@@ -1065,8 +1417,36 @@ def harvest(
     if args.router in {"openai", "live"}:
         if live_config is None:
             live_config = _resolve_live_settings(args)
-    elif args.router != "replay":
+        fast_model = str(live_config.get("fast_model") or getattr(args, "fast_model", None) or "")
+        deep_model = str(live_config.get("deep_model") or getattr(args, "deep_model", None) or "")
+        teacher_model = live_config.get("teacher_model", getattr(args, "teacher_model", None))
+        pricing = dict(live_config.get("pricing") or {})
+    elif args.router == "replay":
+        fast_model = str(getattr(args, "fast_model", None) or _REPLAY_FAST_MODEL)
+        deep_model = str(getattr(args, "deep_model", None) or _REPLAY_DEEP_MODEL)
+        teacher_model = getattr(args, "teacher_model", None)
+        pricing = {}
+    else:
         raise ValueError(f"unknown router: {args.router!r}")
+    profiles, ramp, teacher_siblings, teacher_model = _resolve_profiles(
+        args,
+        fast_model=fast_model,
+        deep_model=deep_model,
+        teacher_model=teacher_model,
+    )
+    active_models = tuple(
+        dict.fromkeys(
+            model for profile in profiles for model in (profile.primary_model, profile.escalation_model)
+        )
+    )
+    if args.router in {"openai", "live"}:
+        validate_pricing_coverage(
+            pricing,
+            active_models,
+            max_cost_usd=args.max_cost_usd,
+        )
+    elif pricing:
+        validate_pricing_coverage(pricing, active_models)
 
     structured_output = bool(args.structured_output)
     workspaces_root = workdir / "workspaces"
@@ -1077,6 +1457,9 @@ def harvest(
         "router": "replay" if args.router == "replay" else "openai",
         "replay_data": args.router == "replay",
         "siblings": siblings,
+        "teacher_siblings": teacher_siblings,
+        "temperature_ramp": list(ramp),
+        "profiles": [{"sibling": profile.sibling, **profile.as_dict()} for profile in profiles],
         "sources_requested": list(args.sources or ()),
         "source_task_counts": dict(source_counts),
         "holdout_families": sorted({str(name).strip().lower() for name in (args.holdout_family or ())}),
@@ -1101,6 +1484,7 @@ def harvest(
             "identical_initial_prefixes": 0,
             "mismatches": [],
         },
+        "usage": aggregate_sibling_usage([]),
         "tasks": [],
         "outputs": {
             "sink": str(out_sink),
@@ -1132,14 +1516,21 @@ def harvest(
                 workspace = Path(temporary)
                 _materialize_task(task, workspace)
                 for sibling in range(siblings):
-                    sibling_entry: dict[str, Any] = {"sibling": sibling}
+                    profile = profiles[sibling]
+                    sibling_entry: dict[str, Any] = {"sibling": sibling, **profile.as_dict()}
                     router: LiveAdapter
                     settings: Settings
                     try:
                         if args.router == "replay":
+                            if teacher_siblings == 0:
+                                fixed_candidate = sibling == 0
+                            else:
+                                fixed_candidate = profile.role == "teacher"
                             router, settings, candidate_name = _build_replay_router(
                                 task,
                                 sibling,
+                                profile=profile,
+                                fixed_candidate=fixed_candidate,
                                 max_tokens=args.max_tokens,
                                 max_requests=args.max_requests,
                                 structured_output=structured_output,
@@ -1150,6 +1541,7 @@ def harvest(
                             router, settings = _build_live_router(
                                 args,
                                 live_config,
+                                profile=profile,
                                 max_tokens=args.max_tokens,
                                 max_requests=args.max_requests,
                                 max_cost_usd=args.max_cost_usd,
@@ -1180,6 +1572,7 @@ def harvest(
                                 "requests": result.requests,
                                 "cost_usd": result.cost_usd,
                                 "cost_status": result.cost_status,
+                                "usage": summarize_usage(result.usage),
                                 "error": result.error,
                             }
                         )
@@ -1188,6 +1581,10 @@ def harvest(
                         sibling_entry.update(
                             {
                                 "success": False,
+                                "requests": 0,
+                                "cost_usd": None,
+                                "cost_status": "unknown",
+                                "usage": summarize_usage([]),
                                 "error": f"{type(exc).__name__}: {exc}",
                             }
                         )
@@ -1247,6 +1644,9 @@ def harvest(
             summary["tasks"].append(task_entry)
 
     summary["telemetry"]["stages"] = dict(stage_counts)
+    summary["usage"] = aggregate_sibling_usage(
+        [entry for task in summary["tasks"] for entry in task["siblings"]]
+    )
     summary["elapsed_s"] = round(time.time() - started, 3)
 
     export_counts = export_dataset(
@@ -1353,6 +1753,9 @@ def build_parser() -> argparse.ArgumentParser:
     live.add_argument("--pricing-file", default=None)
     live.add_argument("--max-cost-usd", type=float, default=None)
     live.add_argument("--temperature", type=float, default=None)
+    live.add_argument("--temperature-ramp", default=None)
+    live.add_argument("--teacher-model", default=None)
+    live.add_argument("--teacher-siblings", type=int, default=0)
     return parser
 
 
@@ -1363,6 +1766,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(f"--siblings must be between {MIN_SIBLINGS} and {MAX_SIBLINGS}")
     if not 100 <= args.max_root_cause_chars <= 2000:
         parser.error("--max-root-cause-chars must be between 100 and 2000")
+    if not 0 <= args.teacher_siblings < args.siblings:
+        parser.error("--teacher-siblings must satisfy 0 <= teacher-siblings < siblings")
+    if args.teacher_siblings > 0 and not (args.teacher_model or "").strip():
+        parser.error("--teacher-model is required when --teacher-siblings > 0")
+    try:
+        _temperature_ramp_from_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     try:
         live_config = _resolve_live_settings(args) if args.router in {"openai", "live"} else None
         summary = harvest(args, live_config=live_config)
@@ -1378,6 +1789,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "solves": output["solves"],
         "telemetry": output["telemetry"],
         "prefixes": output["prefixes"],
+        "usage": output["usage"],
         "holdout_excluded_count": output["holdout_excluded_count"],
         "export": output["export"],
         "dataset_checks": output["dataset_checks"],
