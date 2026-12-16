@@ -498,3 +498,444 @@ def test_ladder_decc_schedule_hook_is_read_only() -> None:
     assert graph.steps == 0
     assert graph.snapshots == len(result.stages)
     assert all(stage.schedule and stage.schedule["read_only"] for stage in result.stages)
+
+
+# ---------------------------------------------------------------------------
+# strict static fragment and dynamic semantics
+# ---------------------------------------------------------------------------
+
+
+def test_strict_scalar_fragment_proves_scalar_patch() -> None:
+    before = "def f(x):\n    if x <= 0:\n        return 1\n    return x + 2\n"
+    after = "def f(x):\n    if x <= 0:\n        return 1\n    return x + 3\n"
+    delta = _delta(before, after)
+    obligations = emit_obligations(delta)
+    assert obligations
+    assert all(obligation.kind != "dynamic_semantics" for obligation in obligations)
+    assert all(obligation.status is Verdict.PROVED for obligation in obligations)
+    result = ladder_module.VerificationLadder(
+        ladder_module.LadderConfig(
+            run_v2=True,
+            run_v3=False,
+            run_v4=False,
+            run_v5=False,
+            run_v6=False,
+        )
+    ).run(delta)
+    assert result.certificate.status is Verdict.PROVED
+    assert result.committable
+
+
+@pytest.mark.parametrize(
+    ("name", "before", "after", "expected"),
+    [
+        (
+            "import",
+            "def f(x):\n    return x + 1\n",
+            "import os\ndef f(x):\n    return x + 2\n",
+            "import statement",
+        ),
+        (
+            "from_import",
+            "def f(x):\n    return x + 1\n",
+            "from __future__ import annotations\ndef f(x):\n    return x + 2\n",
+            "import statement",
+        ),
+        (
+            "class",
+            "def f(x):\n    return x + 1\n",
+            "class C:\n    pass\ndef f(x):\n    return x + 2\n",
+            "class definition",
+        ),
+        (
+            "call",
+            "def f(x):\n    return x + 1\n",
+            "def f(x):\n    return abs(x)\n",
+            "dynamic expression Call",
+        ),
+        (
+            "attribute",
+            "def f(x):\n    return x + 1\n",
+            "def f(x):\n    return x.real\n",
+            "dynamic expression Attribute",
+        ),
+        (
+            "subscript",
+            "def f(x):\n    return x + 1\n",
+            "def f(x):\n    return x[0]\n",
+            "dynamic expression Subscript",
+        ),
+        (
+            "comprehension",
+            "def f(x):\n    return x + 1\n",
+            "def f(x):\n    return [y for y in [1, 2]]\n",
+            "dynamic expression ListComp",
+        ),
+        (
+            "pow",
+            "def f(x):\n    return x + 1\n",
+            "def f(x):\n    return x ** 2\n",
+            "binary operator Pow",
+        ),
+        (
+            "module_assignment",
+            "LIMIT = 2\ndef f(x):\n    return x + 1\n",
+            "LIMIT = 3\ndef f(x):\n    return x + 2\n",
+            "module-level Assign",
+        ),
+        (
+            "added_function",
+            "def f(x):\n    return x + 1\n",
+            "def f(x):\n    return x + 2\n\ndef g(y):\n    return y + 1\n",
+            "added function 'g'",
+        ),
+        (
+            "deleted_function",
+            "def f(x):\n    return x + 1\n\ndef g(y):\n    return y + 1\n",
+            "def f(x):\n    return x + 2\n",
+            "deleted function 'g'",
+        ),
+        (
+            "added_file",
+            "",
+            "def f(x):\n    return x + 1\n",
+            "added file or empty before source",
+        ),
+        (
+            "deleted_file",
+            "def f(x):\n    return x + 1\n",
+            "",
+            "after source is empty",
+        ),
+        (
+            "parse_error",
+            "def f(x):\n    return x + 1\n",
+            "def f(x)\n    return x + 2\n",
+            "after source does not parse",
+        ),
+    ],
+)
+def test_dynamic_semantics_marks_fragment_gaps(name: str, before: str, after: str, expected: str) -> None:
+    _ = name
+    obligations = emit_obligations(_delta(before, after))
+    dynamic = [item for item in obligations if item.kind == "dynamic_semantics"]
+    assert len(dynamic) == 1
+    assert dynamic[0].status is Verdict.UNKNOWN
+    assert dynamic[0].subject == "src/mod.py"
+    assert dynamic[0].validator == "V0"
+    assert expected in dynamic[0].detail
+    # No heuristic PROVED from V0 may survive outside the strict fragment.
+    assert all(
+        item.status is not Verdict.PROVED for item in obligations if item.kind not in {"protected_file_edit"}
+    )
+
+
+def test_dynamic_semantics_blocks_commit_and_v6_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = "def f(x):\n    return x\n"
+    after = "import external\n\ndef f(x):\n    external.save(x)\n    return x\n"
+    delta = _delta(before, after)
+    config = ladder_module.LadderConfig(
+        run_v2=True,
+        run_v3=False,
+        run_v4=False,
+        run_v5=False,
+        run_v6=False,
+    )
+    blocked = ladder_module.VerificationLadder(config).run(delta)
+    assert blocked.certificate.status is Verdict.UNKNOWN
+    assert not blocked.committable
+    dynamic = next(item for item in blocked.certificate.obligations if item.kind == "dynamic_semantics")
+    assert dynamic.status is Verdict.UNKNOWN
+
+    def fake_pytest(root: str, targets: list[str], **kwargs: object) -> dict[str, object]:
+        _ = root, targets, kwargs
+        return {
+            "returncode": 0,
+            "passed": True,
+            "stdout": "",
+            "stderr": "",
+            "verification_mode": "pytest_full",
+            "elapsed_ms": 1.0,
+        }
+
+    monkeypatch.setattr(ladder_module, "_run_pytest", fake_pytest)
+    v6_config = ladder_module.LadderConfig(
+        run_v2=True,
+        run_v3=False,
+        run_v4=False,
+        run_v5=False,
+        run_v6=True,
+        use_worker_pool=False,
+    )
+    overridden = ladder_module.VerificationLadder(v6_config).run(delta)
+    assert overridden.stage_map["V6"].status is Verdict.PROVED
+    assert overridden.certificate.status is Verdict.PROVED
+    assert overridden.committable
+    assert any(witness.kind == "pytest_full" and witness.passed for witness in overridden.witnesses)
+    dynamic = next(item for item in overridden.certificate.obligations if item.kind == "dynamic_semantics")
+    assert dynamic.status is Verdict.UNKNOWN
+
+
+def test_obligation_table_does_not_suppress_later_unknown() -> None:
+    table = ladder_module._ObligationTable()
+    proved = _obligation(status=Verdict.PROVED, validator="V0")
+    unknown = _obligation(status=Verdict.UNKNOWN, validator="V1")
+    refuted = _obligation(status=Verdict.REFUTED, validator="V4")
+
+    table.put(proved)
+    table.put(unknown)
+    assert table.get("div_by_zero", "mod:f") == unknown
+    table.put(proved)
+    assert table.get("div_by_zero", "mod:f") == proved
+
+    # A terminal refutation (for example a V4 witness) is never overwritten.
+    table.put(refuted, terminal=True)
+    table.put(proved)
+    assert table.get("div_by_zero", "mod:f") == refuted
+
+    # A non-terminal syntactic refutation may be replaced by a precise proof.
+    fresh = ladder_module._ObligationTable()
+    fresh.put(refuted, terminal=False)
+    fresh.put(proved)
+    assert fresh.get("div_by_zero", "mod:f") == proved
+
+
+def test_ladder_v1_obligations_keep_path_qualified_subject() -> None:
+    before = "def f(x):\n    return x + 1\n"
+    after = "def f(x):\n    if x <= 0:\n        return 1\n    return x + 2\n"
+    result = ladder_module.VerificationLadder(
+        ladder_module.LadderConfig(
+            run_v2=False,
+            run_v3=False,
+            run_v4=False,
+            run_v5=False,
+            run_v6=False,
+        )
+    ).run(_delta(before, after))
+    v1_obligations = result.stage_map["V1"].obligations
+    assert v1_obligations
+    assert all(item.subject == "src/mod.py:f" for item in v1_obligations)
+
+
+# ---------------------------------------------------------------------------
+# V1 soundness regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "expected"),
+    [
+        (
+            "not_equal_narrowing",
+            "def f(x):\n    if x != 5:\n        return 10 // x\n    return 0\n",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "augassign",
+            "def f(x):\n    x += 1\n    return 10 // x\n",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "mult_zero",
+            "def f(x):\n    y = x * 0\n    return 10 // y\n",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "invert",
+            "def f(x):\n    if x == -1:\n        return 10 // ~x\n    return 0\n",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "comprehension_shadow",
+            "def f(x):\n    if x != 0:\n        return [1 // x for x in [0]]\n    return 0\n",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "namedexpr",
+            "def f(x):\n    if x != 0:\n        y = (x := 0)\n        return 10 // x\n    return 0\n",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "lambda_uncalled",
+            "def f(x):\n    g = lambda y: 10 // y\n    return x\n",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "generator_uncalled",
+            "def f(x):\n    return (10 // y for y in [0])\n",
+            Verdict.UNKNOWN,
+        ),
+    ],
+)
+def test_v1_dynamic_probes_are_unknown(name: str, source: str, expected: Verdict) -> None:
+    _ = name
+    result = analyze_function(source, source=source)
+    assert result.status("div_by_zero") is expected
+
+
+def test_v1_preserves_forbidden_effect_refutation() -> None:
+    source = 'import os\ndef f(x):\n    os.system("echo hi")\n    return x\n'
+    result = analyze_function(source, source=source)
+    assert result.status("forbidden_effect") is Verdict.REFUTED
+    effect = next(item for item in result.obligations if item.kind == "forbidden_effect")
+    assert "proc.spawn" in effect.detail
+
+
+# ---------------------------------------------------------------------------
+# V2 encoder/state-tracking soundness and coverage regressions
+# ---------------------------------------------------------------------------
+
+
+def _smt_obligation(source: str, kind: str) -> Obligation:
+    residual = Obligation(
+        kind=kind,
+        status=Verdict.UNKNOWN,
+        subject="mod:f",
+        detail="V1 residual",
+        validator="V1",
+    )
+    result = analyze_function_smt(source, (residual,), source=source)
+    assert len(result.obligations) == 1
+    return result.obligations[0]
+
+
+@pytest.mark.skipif(not smt_available(), reason="z3 is not installed")
+def test_smt_never_proves_unsound_division_operators() -> None:
+    probes = [
+        (
+            "def f(x):\n    if (x + 1) / 2 == 0:\n        return 0\n    return 20 // x\n",
+            Verdict.REFUTED,
+        ),
+        (
+            "def f(x):\n    if (x - 1) % -2 == 1:\n        return 0\n    return 20 // x\n",
+            Verdict.REFUTED,
+        ),
+        (
+            "def f(x):\n    if (x - 1) // -2 == 0:\n        return 0\n    return 20 // x\n",
+            Verdict.REFUTED,
+        ),
+        (
+            "def f(x):\n    a = 10 // 2\n    b = 0 ** -1\n    return a + b\n",
+            Verdict.UNKNOWN,
+        ),
+    ]
+    for source, expected in probes:
+        obligation = _smt_obligation(source, "div_by_zero")
+        assert obligation.status is expected
+        assert obligation.status is not Verdict.PROVED
+
+
+@pytest.mark.skipif(not smt_available(), reason="z3 is not installed")
+def test_smt_tracks_bindings_branches_loops_and_exceptions() -> None:
+    expectations = [
+        (
+            "branch_same_constant",
+            "def f(x):\n    if x > 0:\n        y = 5\n    else:\n        y = 5\n    return 10 // y\n",
+            "div_by_zero",
+            Verdict.PROVED,
+        ),
+        (
+            "branch_guard_rebind",
+            "def f(x):\n    if x == 0:\n        return 0\n    x = 0\n    return 10 // x\n",
+            "div_by_zero",
+            Verdict.REFUTED,
+        ),
+        (
+            "loop_assign_zero",
+            "def f(x):\n    y = 1\n    while x > 0:\n        y = 0\n        x = x - 1\n    return 10 // y\n",
+            "div_by_zero",
+            Verdict.REFUTED,
+        ),
+        (
+            "try_unsafe_handler",
+            "def f(x):\n    y = 2\n    try:\n        y = x\n        int('bad')\n"
+            "    except ValueError:\n        pass\n    return 10 // y\n",
+            "div_by_zero",
+            Verdict.REFUTED,
+        ),
+        (
+            "with_may_suppress",
+            "def f(x):\n    y = 1\n    with x:\n        y = x\n    return 10 // y\n",
+            "div_by_zero",
+            Verdict.REFUTED,
+        ),
+        (
+            "global_rebind",
+            "def f(x):\n    global y\n    y = x\n    return 10 // y\n",
+            "div_by_zero",
+            Verdict.REFUTED,
+        ),
+        (
+            "walrus_shadow",
+            "def f(x):\n    if x != 0:\n        y = (x := 0)\n        return 10 // x\n    return 0\n",
+            "div_by_zero",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "comprehension_shadow",
+            "def f(x):\n    if x != 0:\n        return [1 // x for x in [0]]\n    return 0\n",
+            "div_by_zero",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "unencodable_other_site",
+            "def f(x):\n    a = 10 // 2\n    b = x ** -1\n    return a + b\n",
+            "div_by_zero",
+            Verdict.UNKNOWN,
+        ),
+    ]
+    for name, source, kind, expected in expectations:
+        obligation = _smt_obligation(source, kind)
+        assert obligation.status is expected, name
+
+
+@pytest.mark.skipif(not smt_available(), reason="z3 is not installed")
+def test_smt_tracks_sequences_and_nullability_rebinds() -> None:
+    expectations = [
+        (
+            "index_same_list",
+            "def f():\n    a = [1, 2]\n    return a[1]\n",
+            "index_bounds",
+            Verdict.PROVED,
+        ),
+        (
+            "index_rebind",
+            "def f(x):\n    a = [1, 2]\n    a = x\n    return a[0]\n",
+            "index_bounds",
+            Verdict.UNKNOWN,
+        ),
+        (
+            "none_rebind_nonnull",
+            "def f(x=None):\n    if x is None:\n        return 0\n    x = 1\n    return x.foo\n",
+            "none_deref",
+            Verdict.PROVED,
+        ),
+        (
+            "none_rebind_null",
+            "def f(x=None):\n    if x is None:\n        return 0\n    x = None\n    return x.foo\n",
+            "none_deref",
+            Verdict.REFUTED,
+        ),
+        (
+            "none_alias_guard",
+            "def f(x=None):\n    if x is None:\n        return 0\n    y = x\n    return y.foo\n",
+            "none_deref",
+            Verdict.PROVED,
+        ),
+    ]
+    for name, source, kind, expected in expectations:
+        obligation = _smt_obligation(source, kind)
+        assert obligation.status is expected, name
+
+
+@pytest.mark.skipif(not smt_available(), reason="z3 is not installed")
+def test_smt_truncated_traversal_never_proves() -> None:
+    lines = ["def f(x):"]
+    for index in range(45):
+        lines.append("    " * (index + 1) + "if x == 0:")
+    lines.append("    " * 46 + "return 10 // 2")
+    lines.append("    " * 45 + "return 0")
+    source = "\n".join(lines) + "\n"
+    obligation = _smt_obligation(source, "div_by_zero")
+    assert obligation.status is Verdict.UNKNOWN
+    assert "nesting" in obligation.detail

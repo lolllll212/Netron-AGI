@@ -45,6 +45,12 @@ def _round_up(value: float) -> float:
     return math.nextafter(value, math.inf) if math.isfinite(value) else value
 
 
+def _interval_bounds(lo: int | float, hi: int | float, kind: str) -> Interval:
+    if (isinstance(lo, float) and math.isnan(lo)) or (isinstance(hi, float) and math.isnan(hi)):
+        return Interval.top(kind)
+    return Interval(lo=lo, hi=hi, kind=kind)
+
+
 @dataclass(frozen=True)
 class Interval:
     """Outward-rounded interval with an explicit bottom/top representation."""
@@ -143,11 +149,11 @@ class Interval:
         if self.bottom or other.bottom:
             return Interval.empty("float")
         if self.kind == other.kind == "int":
-            return Interval.of(self.lo + other.lo, self.hi + other.hi, "int")
-        return Interval(
-            lo=_round_down(float(self.lo) + float(other.lo)),
-            hi=_round_up(float(self.hi) + float(other.hi)),
-            kind="float",
+            return _interval_bounds(self.lo + other.lo, self.hi + other.hi, "int")
+        return _interval_bounds(
+            _round_down(float(self.lo) + float(other.lo)),
+            _round_up(float(self.hi) + float(other.hi)),
+            "float",
         )
 
     def sub(self, other: Interval) -> Interval:
@@ -168,6 +174,8 @@ class Interval:
                 self.hi * other.lo,
                 self.hi * other.hi,
             ]
+            if any(isinstance(value, float) and math.isnan(value) for value in products):
+                return Interval.top("int")
             return Interval.of(min(products), max(products), "int")
         products = [
             float(self.lo) * float(other.lo),
@@ -175,10 +183,9 @@ class Interval:
             float(self.hi) * float(other.lo),
             float(self.hi) * float(other.hi),
         ]
-        finite = [value for value in products if not math.isnan(value)]
-        if not finite:
+        if any(math.isnan(value) for value in products):
             return Interval.top("float")
-        return Interval(lo=_round_down(min(finite)), hi=_round_up(max(finite)), kind="float")
+        return _interval_bounds(_round_down(min(products)), _round_up(max(products)), "float")
 
     def div(self, other: Interval) -> Interval:
         if self.bottom or other.bottom:
@@ -191,20 +198,17 @@ class Interval:
             float(self.hi) / float(other.lo),
             float(self.hi) / float(other.hi),
         ]
-        finite = [value for value in values if not math.isnan(value)]
-        if not finite:
+        if any(math.isnan(value) for value in values):
             return Interval.top("float")
-        return Interval(lo=_round_down(min(finite)), hi=_round_up(max(finite)), kind="float")
+        return _interval_bounds(_round_down(min(values)), _round_up(max(values)), "float")
 
     def floordiv(self, other: Interval) -> Interval:
         quotient = self.div(other)
         if quotient.bottom or quotient.is_top:
             return quotient
-        return Interval(
-            lo=math.floor(quotient.lo),
-            hi=math.floor(quotient.hi),
-            kind="int",
-        )
+        lo = quotient.lo if not math.isfinite(quotient.lo) else math.floor(quotient.lo)
+        hi = quotient.hi if not math.isfinite(quotient.hi) else math.floor(quotient.hi)
+        return _interval_bounds(lo, hi, "int")
 
     def mod(self, other: Interval) -> Interval:
         if other.contains_zero:
@@ -565,6 +569,8 @@ class _Interpreter:
         self.returns: list[AbstractValue] = []
         self.loops_seen = False
         self.unsupported = False
+        self.unmodeled_state = False
+        self.conservative = 0
         self.states: list[AbstractState] = []
 
     def initial_state(self) -> AbstractState:
@@ -597,7 +603,98 @@ class _Interpreter:
         return AbstractState(bindings=bindings)
 
     def issue(self, kind: str, status: Verdict, detail: str, path: Sequence[str]) -> None:
+        if (
+            self.conservative
+            and status is Verdict.REFUTED
+            and kind
+            in {
+                ObligationKind.NONE_DEREF.value,
+                ObligationKind.DIV_BY_ZERO.value,
+                ObligationKind.INDEX_BOUNDS.value,
+            }
+        ):
+            status = Verdict.UNKNOWN
         self.issues[kind].append((status, detail, tuple(path)))
+
+    def _bind_unknown_target(self, target: ast.AST, state: AbstractState) -> AbstractState:
+        if isinstance(target, ast.Name):
+            return state.set(target.id, AbstractValue.top("unknown"))
+        if isinstance(target, (ast.Tuple, ast.List)):
+            for item in target.elts:
+                state = self._bind_unknown_target(item, state)
+            return state
+        if isinstance(target, ast.Starred):
+            return self._bind_unknown_target(target.value, state)
+        return state
+
+    def _eval_comprehension(
+        self, node: ast.ListComp | ast.SetComp | ast.DictComp, state: AbstractState
+    ) -> AbstractValue:
+        inner = state
+        effects: set[str] = set()
+        taint: set[str] = set()
+        for generator in node.generators:
+            iterable = self.eval_expr(generator.iter, inner)
+            effects.update(iterable.effects)
+            taint.update(iterable.taint)
+            inner = self._bind_unknown_target(generator.target, inner)
+            for condition in generator.ifs:
+                guard = self.eval_expr(condition, inner)
+                effects.update(guard.effects)
+                taint.update(guard.taint)
+        if isinstance(node, ast.DictComp):
+            key = self.eval_expr(node.key, inner)
+            value = self.eval_expr(node.value, inner)
+            effects.update(key.effects)
+            effects.update(value.effects)
+            taint.update(key.taint)
+            taint.update(value.taint)
+            kind = "dict"
+        else:
+            element = self.eval_expr(node.elt, inner)
+            effects.update(element.effects)
+            taint.update(element.taint)
+            kind = "set" if isinstance(node, ast.SetComp) else "list"
+        return AbstractValue.top(kind).with_effects(effects).with_taint(taint)
+
+    def _conservative_scan(self, node: ast.AST | None) -> None:
+        """Record UNKNOWN risk sites for lazy or uncalled nested scopes."""
+
+        if node is None:
+            return
+        self.conservative += 1
+        try:
+            for child in ast.walk(node):
+                line = getattr(child, "lineno", 0)
+                if isinstance(child, ast.BinOp) and isinstance(child.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    self.issue(
+                        ObligationKind.DIV_BY_ZERO.value,
+                        Verdict.UNKNOWN,
+                        f"division in lazy/nested scope at line {line}",
+                        [],
+                    )
+                elif isinstance(child, ast.Subscript):
+                    self.issue(
+                        ObligationKind.INDEX_BOUNDS.value,
+                        Verdict.UNKNOWN,
+                        f"subscript in lazy/nested scope at line {line}",
+                        [],
+                    )
+                    self.issue(
+                        ObligationKind.NONE_DEREF.value,
+                        Verdict.UNKNOWN,
+                        f"subscript in lazy/nested scope at line {line}",
+                        [],
+                    )
+                elif isinstance(child, ast.Attribute):
+                    self.issue(
+                        ObligationKind.NONE_DEREF.value,
+                        Verdict.UNKNOWN,
+                        f"attribute in lazy/nested scope at line {line}",
+                        [],
+                    )
+        finally:
+            self.conservative -= 1
 
     def eval_expr(self, node: ast.AST | None, state: AbstractState) -> AbstractValue:
         if node is None:
@@ -617,6 +714,21 @@ class _Interpreter:
             return AbstractValue.sequence([self.eval_expr(item, state) for item in node.elts], kind="set")
         if isinstance(node, ast.Dict):
             return AbstractValue.top("dict")
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            return self._eval_comprehension(node, state)
+        if isinstance(node, ast.GeneratorExp):
+            self._conservative_scan(node)
+            return AbstractValue.top("generator")
+        if isinstance(node, ast.Lambda):
+            effects: set[str] = set()
+            taint: set[str] = set()
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    value = self.eval_expr(default, state)
+                    effects.update(value.effects)
+                    taint.update(value.taint)
+            self._conservative_scan(node.body)
+            return AbstractValue.top("callable").with_effects(effects).with_taint(taint)
         if isinstance(node, ast.BinOp):
             left = self.eval_expr(node.left, state)
             right = self.eval_expr(node.right, state)
@@ -673,7 +785,18 @@ class _Interpreter:
                 return AbstractValue(
                     interval=Interval.of(0, 1, "int"), kind="bool", effects=value.effects, taint=value.taint
                 )
-            return value
+            if isinstance(node.op, ast.UAdd):
+                return value
+            # Invert (~x) and any other unary operator are not modeled by a
+            # faithful interval transfer function; stay at top so downstream
+            # zero-division checks remain conservative.
+            return AbstractValue(
+                interval=Interval.top("int" if value.kind in {"int", "bool"} else "float"),
+                nullness=value.nullness,
+                kind=value.kind if value.kind in {"int", "bool"} else "unknown",
+                effects=value.effects,
+                taint=value.taint,
+            )
         if isinstance(node, ast.BoolOp):
             values = [self.eval_expr(item, state) for item in node.values]
             effects: set[str] = set()
@@ -811,6 +934,7 @@ class _Interpreter:
         if isinstance(node, (ast.Starred, ast.Await, ast.Yield, ast.YieldFrom)):
             return self.eval_expr(getattr(node, "value", None), state)
         if isinstance(node, ast.NamedExpr):
+            self.unmodeled_state = True
             value = self.eval_expr(node.value, state)
             return value
         return AbstractValue.top("unknown")
@@ -820,32 +944,39 @@ class _Interpreter:
             return self.refine(state, test.operand, not truth)
         if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.left, ast.Name):
             name = test.left.id
+            operator = test.ops[0]
             comparator = test.comparators[0]
             value = self.eval_expr(name, state)
-            if isinstance(comparator, ast.Constant):
+            if (
+                isinstance(comparator, ast.Constant)
+                and comparator.value is None
+                and isinstance(operator, (ast.Is, ast.IsNot))
+            ):
+                is_null = isinstance(operator, ast.Is) == truth
+                if is_null:
+                    return state.set(name, value.nullable() if value.kind != "none" else value)
+                return state.set(name, value.nonnull())
+            if isinstance(comparator, ast.Constant) and isinstance(comparator.value, (int, float)):
                 constant = comparator.value
-                if constant is None and isinstance(test.ops[0], (ast.Is, ast.IsNot)):
-                    is_null = isinstance(test.ops[0], ast.Is) == truth
-                    if is_null:
-                        return state.set(name, value.nullable() if value.kind != "none" else value)
+                # Refining the false branch of numeric comparisons is not
+                # needed for the obligations and is easy to get wrong with
+                # open intervals; stay conservative there.
+                if not truth:
+                    return state
+                if isinstance(operator, ast.Eq):
+                    interval = value.interval.intersect(Interval.of(constant, constant, value.interval.kind))
+                    return state.set(name, _with_interval(value, interval))
+                if isinstance(operator, (ast.Gt, ast.GtE)):
+                    interval = value.interval.intersect(Interval.of(constant, math.inf, value.interval.kind))
+                    return state.set(name, _with_interval(value, interval))
+                if isinstance(operator, (ast.Lt, ast.LtE)):
+                    interval = value.interval.intersect(Interval.of(-math.inf, constant, value.interval.kind))
+                    return state.set(name, _with_interval(value, interval))
+                if isinstance(operator, ast.NotEq) and constant != 0:
                     return state.set(name, value.nonnull())
-                if isinstance(constant, (int, float)):
-                    if isinstance(test.ops[0], (ast.NotEq, ast.Gt, ast.GtE)):
-                        if truth:
-                            interval = value.interval.intersect(
-                                Interval.of(constant, math.inf, value.interval.kind)
-                            )
-                            return state.set(name, _with_interval(value, interval))
-                    elif isinstance(test.ops[0], (ast.Eq, ast.Lt, ast.LtE)):
-                        if truth:
-                            interval = value.interval.intersect(
-                                Interval.of(-math.inf, constant, value.interval.kind)
-                            )
-                            return state.set(name, _with_interval(value, interval))
-                    elif isinstance(test.ops[0], ast.Eq) and constant != 0 and truth:
-                        return state.set(name, value.nonnull())
-            if isinstance(comparator, ast.Constant) and comparator.value is None:
-                pass
+                # ``x != c`` cannot be represented as a single interval without
+                # excluding valid values; do not narrow it.
+                return state
         if isinstance(test, ast.Name):
             value = state.get(test.id)
             return state.set(test.id, value.nonnull() if truth else value.nullable())
@@ -859,49 +990,51 @@ class _Interpreter:
             current = self.exec_statement(statement, current)
         return current
 
+    def _assign_target(self, target: ast.AST, value: AbstractValue, state: AbstractState) -> AbstractState:
+        if isinstance(target, ast.Name):
+            return state.set(target.id, value)
+        if isinstance(target, ast.Attribute):
+            base = self.eval_expr(target.value, state)
+            if base.nullness & Nullness.NULL:
+                status = Verdict.REFUTED if base.nullness == Nullness.NULL else Verdict.UNKNOWN
+                self.issue(
+                    ObligationKind.NONE_DEREF.value,
+                    status,
+                    f"attribute assignment on nullable {_expr_text(target.value)}",
+                    [*state.path, f"{_expr_text(target.value)} is not None"],
+                )
+            return state.set("__effects__", state.get("__effects__").with_effects({"state.write"}))
+        if isinstance(target, ast.Subscript):
+            base = self.eval_expr(target.value, state)
+            index = self.eval_expr(target.slice, state)
+            if base.nullness & Nullness.NULL:
+                self.issue(
+                    ObligationKind.NONE_DEREF.value,
+                    Verdict.REFUTED if base.nullness == Nullness.NULL else Verdict.UNKNOWN,
+                    f"subscript assignment on nullable {_expr_text(target.value)}",
+                    [*state.path, f"{_expr_text(target.value)} is not None"],
+                )
+            if base.length is not None and (index.interval.lo < 0 or index.interval.hi >= base.length):
+                self.issue(
+                    ObligationKind.INDEX_BOUNDS.value,
+                    Verdict.REFUTED if index.interval.lo == index.interval.hi else Verdict.UNKNOWN,
+                    f"index may be outside 0..{base.length - 1}",
+                    [*state.path, f"0 <= {_expr_text(target.slice)} < {base.length}"],
+                )
+            return state.set("__effects__", state.get("__effects__").with_effects({"state.write"}))
+        return state
+
     def exec_statement(self, statement: ast.stmt, state: AbstractState) -> AbstractState:
         if isinstance(statement, (ast.Assign, ast.AnnAssign)):
             value = self.eval_expr(statement.value, state)
             targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
             for target in targets:
-                if isinstance(target, ast.Name):
-                    state = state.set(target.id, value)
-                elif isinstance(target, ast.Attribute):
-                    base = self.eval_expr(target.value, state)
-                    if base.nullness & Nullness.NULL:
-                        status = Verdict.REFUTED if base.nullness == Nullness.NULL else Verdict.UNKNOWN
-                        self.issue(
-                            ObligationKind.NONE_DEREF.value,
-                            status,
-                            f"attribute assignment on nullable {_expr_text(target.value)}",
-                            [*state.path, f"{_expr_text(target.value)} is not None"],
-                        )
-                    state = state.set("__effects__", state.get("__effects__").with_effects({"state.write"}))
-                elif isinstance(target, ast.Subscript):
-                    base = self.eval_expr(target.value, state)
-                    index = self.eval_expr(target.slice, state)
-                    if base.nullness & Nullness.NULL:
-                        self.issue(
-                            ObligationKind.NONE_DEREF.value,
-                            Verdict.REFUTED if base.nullness == Nullness.NULL else Verdict.UNKNOWN,
-                            f"subscript assignment on nullable {_expr_text(target.value)}",
-                            [*state.path, f"{_expr_text(target.value)} is not None"],
-                        )
-                    if base.length is not None and (
-                        index.interval.lo < 0 or index.interval.hi >= base.length
-                    ):
-                        self.issue(
-                            ObligationKind.INDEX_BOUNDS.value,
-                            Verdict.REFUTED if index.interval.lo == index.interval.hi else Verdict.UNKNOWN,
-                            f"index may be outside 0..{base.length - 1}",
-                            [*state.path, f"0 <= {_expr_text(target.slice)} < {base.length}"],
-                        )
-                    state = state.set("__effects__", state.get("__effects__").with_effects({"state.write"}))
+                state = self._assign_target(target, value, state)
         elif isinstance(statement, ast.AugAssign):
-            target_state = self.exec_statement(
-                ast.Assign(targets=[statement.target], value=statement.value), state
-            )
-            state = target_state
+            operation = ast.BinOp(left=statement.target, op=statement.op, right=statement.value)
+            ast.copy_location(operation, statement)
+            value = self.eval_expr(operation, state)
+            state = self._assign_target(statement.target, value, state)
         elif isinstance(statement, ast.Expr):
             self.eval_expr(statement.value, state)
         elif isinstance(statement, ast.Return):
@@ -1005,6 +1138,18 @@ class _Interpreter:
                 if self.loops_seen and status is Verdict.PROVED:
                     status = Verdict.UNKNOWN
                     detail = "loop invariant not established"
+            if (
+                self.unmodeled_state
+                and status is Verdict.PROVED
+                and kind
+                in {
+                    ObligationKind.NONE_DEREF.value,
+                    ObligationKind.DIV_BY_ZERO.value,
+                    ObligationKind.INDEX_BOUNDS.value,
+                }
+            ):
+                status = Verdict.UNKNOWN
+                detail = "assignment expression not modeled by V1"
             if entries and not preconditions.get(kind):
                 preconditions[kind] = tuple(entries[-1][2])
             if kind == ObligationKind.FORBIDDEN_EFFECT.value:
@@ -1017,7 +1162,7 @@ class _Interpreter:
                 elif self.allowed_effects is not None and effects - self.allowed_effects:
                     status = Verdict.REFUTED
                     detail = f"effects outside footprint: {sorted(effects - self.allowed_effects)}"
-                elif not effects:
+                elif not effects and status is not Verdict.REFUTED:
                     status = Verdict.PROVED
                     detail = "no effects"
             obligations.append(

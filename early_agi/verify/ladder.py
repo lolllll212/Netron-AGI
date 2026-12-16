@@ -275,8 +275,6 @@ class _ObligationTable:
                 # A later precise stage may replace a syntactic false positive,
                 # but a concrete witness may never be replaced.
                 pass
-            if previous.proved and obligation.unknown:
-                return
         self._items[key] = (obligation, terminal)
 
     def extend(self, obligations: Iterable[Obligation], *, terminal: bool = False) -> None:
@@ -518,19 +516,21 @@ class VerificationLadder:
                     if not function.after_source or function.qualname == "<module>":
                         continue
                     try:
-                        result = analyzer.analyze(
-                            function.after_source,
-                            qualname=f"{function.path}:{function.qualname}",
-                        )
+                        subject = f"{function.path}:{function.qualname}"
+                        result = analyzer.analyze(function.after_source, qualname=subject)
                     except Exception:
                         continue
                     v1_results.append(result)
+                    v1_subject = result.function or subject
                     for obligation in result.obligations:
                         v1_obligations.append(
-                            obligation.with_status(
-                                obligation.status,
-                                validator="V1",
+                            Obligation(
+                                kind=obligation.kind,
+                                status=obligation.status,
+                                subject=v1_subject,
                                 detail=obligation.detail,
+                                validator="V1",
+                                evidence=obligation.evidence,
                             )
                         )
             table.extend(v1_obligations, terminal=False)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import difflib
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -973,6 +974,16 @@ def _div_zero_status(node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[Verd
                     _update_const_env(target, statement.value, current)
             elif isinstance(statement, ast.AnnAssign):
                 _update_const_env(statement.target, statement.value, current)
+            elif isinstance(statement, ast.AugAssign):
+                if isinstance(statement.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    has_division = True
+                    value = _const_value(statement.value, current)
+                    if value == 0:
+                        refutation.append(f"line {statement.lineno}: constant zero divisor")
+                    elif value is None:
+                        symbolic = True
+                if isinstance(statement.target, ast.Name):
+                    current.pop(statement.target.id, None)
             elif isinstance(statement, ast.If):
                 then_env = dict(current)
                 else_env = dict(current)
@@ -1228,46 +1239,458 @@ def _function_statuses(
     }
 
 
+_DYNAMIC_SEMANTICS_KIND = "dynamic_semantics"
+_MAX_FRAGMENT_GAPS = 8
+
+_ALLOWED_BINARY_OPS = (
+    ast.Add,
+    ast.Sub,
+    ast.Mult,
+    ast.Div,
+    ast.FloorDiv,
+    ast.Mod,
+    ast.LShift,
+    ast.RShift,
+    ast.BitOr,
+    ast.BitXor,
+    ast.BitAnd,
+)
+_ALLOWED_UNARY_OPS = (ast.UAdd, ast.USub, ast.Not, ast.Invert)
+_ALLOWED_BOOL_OPS = (ast.And, ast.Or)
+_ALLOWED_COMPARE_OPS = (
+    ast.Eq,
+    ast.NotEq,
+    ast.Lt,
+    ast.LtE,
+    ast.Gt,
+    ast.GtE,
+    ast.Is,
+    ast.IsNot,
+    ast.In,
+    ast.NotIn,
+)
+
+
+def _fragment_reason(node: ast.AST, message: str) -> str:
+    line = getattr(node, "lineno", None)
+    return f"line {line}: {message}" if line else message
+
+
+def _scalar_expression_gap(node: ast.AST | None) -> str | None:
+    """Return why an expression is outside the strict scalar fragment, or None."""
+
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant):
+        return None
+    if isinstance(node, ast.Name):
+        if isinstance(node.ctx, ast.Load):
+            return None
+        return _fragment_reason(node, f"name {node.id!r} in non-load context")
+    if isinstance(node, ast.BinOp):
+        if not isinstance(node.op, _ALLOWED_BINARY_OPS):
+            return _fragment_reason(node, f"binary operator {type(node.op).__name__}")
+        return _scalar_expression_gap(node.left) or _scalar_expression_gap(node.right)
+    if isinstance(node, ast.UnaryOp):
+        if not isinstance(node.op, _ALLOWED_UNARY_OPS):
+            return _fragment_reason(node, f"unary operator {type(node.op).__name__}")
+        return _scalar_expression_gap(node.operand)
+    if isinstance(node, ast.BoolOp):
+        if not isinstance(node.op, _ALLOWED_BOOL_OPS):
+            return _fragment_reason(node, f"boolean operator {type(node.op).__name__}")
+        for value in node.values:
+            gap = _scalar_expression_gap(value)
+            if gap:
+                return gap
+        return None
+    if isinstance(node, ast.Compare):
+        for operator in node.ops:
+            if not isinstance(operator, _ALLOWED_COMPARE_OPS):
+                return _fragment_reason(node, f"comparison operator {type(operator).__name__}")
+        gap = _scalar_expression_gap(node.left)
+        if gap:
+            return gap
+        for comparator in node.comparators:
+            gap = _scalar_expression_gap(comparator)
+            if gap:
+                return gap
+        return None
+    if isinstance(node, ast.IfExp):
+        for part in (node.test, node.body, node.orelse):
+            gap = _scalar_expression_gap(part)
+            if gap:
+                return gap
+        return None
+    if isinstance(node, (ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.expr_context)):
+        return None
+    return _fragment_reason(node, f"dynamic expression {type(node).__name__}")
+
+
+def _statement_gap(statement: ast.stmt) -> str | None:
+    """Return why a function-body statement is outside the static fragment."""
+
+    line = getattr(statement, "lineno", 0)
+    if isinstance(statement, ast.Assign):
+        if getattr(statement, "type_comment", None):
+            return f"line {line}: assignment type comment"
+        for target in statement.targets:
+            if not isinstance(target, ast.Name) or not isinstance(target.ctx, ast.Store):
+                return f"line {line}: unsupported assignment target {type(target).__name__}"
+        return _scalar_expression_gap(statement.value)
+    if isinstance(statement, ast.AnnAssign):
+        if getattr(statement, "type_comment", None):
+            return f"line {line}: annotated assignment type comment"
+        if not isinstance(statement.target, ast.Name) or not isinstance(statement.target.ctx, ast.Store):
+            return f"line {line}: unsupported annotated assignment target {type(statement.target).__name__}"
+        gap = _scalar_expression_gap(statement.annotation)
+        if gap:
+            return gap
+        return _scalar_expression_gap(statement.value)
+    if isinstance(statement, ast.AugAssign):
+        if not isinstance(statement.target, ast.Name) or not isinstance(statement.target.ctx, ast.Store):
+            return f"line {line}: unsupported augmented assignment target {type(statement.target).__name__}"
+        if not isinstance(statement.op, _ALLOWED_BINARY_OPS):
+            return f"line {line}: augmented operator {type(statement.op).__name__}"
+        return _scalar_expression_gap(statement.value)
+    if isinstance(statement, ast.Return):
+        return _scalar_expression_gap(statement.value)
+    if isinstance(statement, ast.If):
+        gap = _scalar_expression_gap(statement.test)
+        if gap:
+            return gap
+        for child in (*statement.body, *statement.orelse):
+            gap = _statement_gap(child)
+            if gap:
+                return gap
+        return None
+    if isinstance(statement, ast.Expr):
+        return _scalar_expression_gap(statement.value)
+    if isinstance(statement, ast.Pass):
+        return None
+    if isinstance(statement, ast.Raise):
+        return _scalar_expression_gap(statement.exc) or _scalar_expression_gap(statement.cause)
+    if isinstance(statement, ast.Assert):
+        return _scalar_expression_gap(statement.test) or _scalar_expression_gap(statement.msg)
+    return f"line {line}: unsupported statement {type(statement).__name__}"
+
+
+def _expression_load_gaps(node: ast.AST | None, assigned: set[str], gaps: list[str]) -> None:
+    if node is None:
+        return
+    if isinstance(node, ast.Name):
+        if isinstance(node.ctx, ast.Load) and node.id not in assigned:
+            gaps.append(f"line {getattr(node, 'lineno', 0)}: non-local or possibly unbound name {node.id!r}")
+        return
+    for child in ast.iter_child_nodes(node):
+        _expression_load_gaps(child, assigned, gaps)
+
+
+def _definite_assignment_gaps(node: ast.FunctionDef) -> list[str]:
+    """Reject loads of globals, builtins, or names not definitely assigned locally."""
+
+    assigned = {argument.arg for argument in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)}
+    gaps: list[str] = []
+
+    def check_block(statements: Sequence[ast.stmt], incoming: set[str]) -> tuple[set[str], bool]:
+        current = set(incoming)
+        terminated = False
+        for statement in statements:
+            if isinstance(statement, ast.Assign):
+                _expression_load_gaps(statement.value, current, gaps)
+                for target in statement.targets:
+                    if isinstance(target, ast.Name):
+                        current.add(target.id)
+            elif isinstance(statement, ast.AnnAssign):
+                if statement.value is not None:
+                    _expression_load_gaps(statement.value, current, gaps)
+                    if isinstance(statement.target, ast.Name):
+                        current.add(statement.target.id)
+            elif isinstance(statement, ast.AugAssign):
+                if isinstance(statement.target, ast.Name):
+                    if statement.target.id not in current:
+                        gaps.append(
+                            f"line {statement.lineno}: non-local or possibly unbound name "
+                            f"{statement.target.id!r} in augmented assignment"
+                        )
+                    _expression_load_gaps(statement.value, current, gaps)
+            elif isinstance(statement, ast.Return):
+                _expression_load_gaps(statement.value, current, gaps)
+                terminated = True
+            elif isinstance(statement, ast.Expr):
+                _expression_load_gaps(statement.value, current, gaps)
+            elif isinstance(statement, ast.Pass):
+                continue
+            elif isinstance(statement, ast.Raise):
+                _expression_load_gaps(statement.exc, current, gaps)
+                _expression_load_gaps(statement.cause, current, gaps)
+                terminated = True
+            elif isinstance(statement, ast.Assert):
+                _expression_load_gaps(statement.test, current, gaps)
+                _expression_load_gaps(statement.msg, current, gaps)
+            elif isinstance(statement, ast.If):
+                _expression_load_gaps(statement.test, current, gaps)
+                then_assigned, then_terminated = check_block(statement.body, current)
+                else_assigned, else_terminated = check_block(statement.orelse, current)
+                if then_terminated and else_terminated:
+                    terminated = True
+                elif then_terminated:
+                    current = else_assigned
+                elif else_terminated:
+                    current = then_assigned
+                else:
+                    current = then_assigned & else_assigned
+            else:
+                gaps.append(f"line {getattr(statement, 'lineno', 0)}: unsupported statement")
+        return current, terminated
+
+    check_block(node.body, assigned)
+    return gaps
+
+
+def _function_fragment_gaps(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    if isinstance(node, ast.AsyncFunctionDef):
+        return [f"line {node.lineno}: async function {node.name!r}"]
+    gaps: list[str] = []
+    line = getattr(node, "lineno", 0)
+    if node.decorator_list:
+        gaps.append(f"line {line}: decorated function {node.name!r}")
+    if node.returns is not None:
+        gaps.append(f"line {line}: return annotation on {node.name!r}")
+    if getattr(node, "type_comment", None):
+        gaps.append(f"line {line}: type comment on {node.name!r}")
+    if getattr(node, "type_params", ()):
+        gaps.append(f"line {line}: type parameters on {node.name!r}")
+    arguments = node.args
+    if arguments.vararg is not None or arguments.kwarg is not None:
+        gaps.append(f"line {line}: variadic parameters on {node.name!r}")
+    for argument in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs):
+        if argument.annotation is not None or getattr(argument, "type_comment", None):
+            gaps.append(f"line {line}: annotation on parameter {argument.arg!r} in {node.name!r}")
+    for default in (*arguments.defaults, *arguments.kw_defaults):
+        if default is not None and not _is_constant_expr(default):
+            gaps.append(f"line {line}: dynamic default expression in {node.name!r}")
+    for statement in node.body:
+        gap = _statement_gap(statement)
+        if gap:
+            gaps.append(f"{gap} in {node.name!r}")
+            break
+    if not gaps:
+        gaps.extend(f"{gap} in {node.name!r}" for gap in _definite_assignment_gaps(node))
+    return gaps
+
+
+def _module_fragment_gaps(source: str, label: str = "module") -> tuple[ast.Module | None, list[str]]:
+    """Certify the whole-module strict static fragment.
+
+    Only an optional module docstring and top-level pure scalar ``def`` functions
+    (no decorators, annotations, variadics, dynamic defaults, imports, classes,
+    assignments, calls, attributes, subscripts, containers, or complex control
+    flow) are admitted.  Anything else is reported as a conservative gap.
+    """
+
+    if not source or not source.strip():
+        return None, [f"{label} source is empty"]
+    tree = _parse(source)
+    if tree is None:
+        return None, [f"{label} source does not parse"]
+    gaps: list[str] = []
+    seen: set[str] = set()
+    for index, statement in enumerate(tree.body):
+        if (
+            index == 0
+            and isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        ):
+            continue
+        if isinstance(statement, ast.FunctionDef):
+            if statement.name in seen:
+                gaps.append(f"{label} line {statement.lineno}: duplicate function {statement.name!r}")
+                break
+            seen.add(statement.name)
+            function_gaps = _function_fragment_gaps(statement)
+            if function_gaps:
+                gaps.extend(f"{label} {statement.name}: {gap}" for gap in function_gaps[:3])
+                break
+            continue
+        if isinstance(statement, ast.AsyncFunctionDef):
+            gaps.append(f"{label} line {statement.lineno}: async function {statement.name!r}")
+        elif isinstance(statement, (ast.Import, ast.ImportFrom)):
+            gaps.append(f"{label} line {statement.lineno}: import statement")
+        elif isinstance(statement, ast.ClassDef):
+            gaps.append(f"{label} line {statement.lineno}: class definition {statement.name!r}")
+        else:
+            gaps.append(
+                f"{label} line {getattr(statement, 'lineno', 0)}: module-level {type(statement).__name__}"
+            )
+        break
+    return tree, gaps
+
+
+def _top_level_function_spans(tree: ast.Module) -> tuple[tuple[int, int], ...]:
+    spans: list[tuple[int, int]] = []
+    for statement in tree.body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = int(getattr(statement, "lineno", 0) or 0)
+            end = int(getattr(statement, "end_lineno", 0) or start)
+            if start:
+                spans.append((start, max(start, end)))
+    return tuple(spans)
+
+
+def _first_uncovered_line(
+    start: int,
+    end: int,
+    spans: Sequence[tuple[int, int]],
+    lines: Sequence[str],
+) -> int | None:
+    cursor = start
+    for span_start, span_end in sorted(spans):
+        if span_end < cursor:
+            continue
+        if span_start > cursor:
+            stop = min(span_start - 1, end)
+            for line in range(cursor, stop + 1):
+                if lines[line - 1].strip():
+                    return line
+        cursor = max(cursor, span_end + 1)
+        if cursor > end:
+            return None
+    for line in range(cursor, end + 1):
+        if lines[line - 1].strip():
+            return line
+    return None
+
+
+def _module_level_change_gaps(
+    before: str,
+    after: str,
+    before_tree: ast.Module,
+    after_tree: ast.Module,
+) -> list[str]:
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    before_spans = _top_level_function_spans(before_tree)
+    after_spans = _top_level_function_spans(after_tree)
+    matcher = difflib.SequenceMatcher(a=before_lines, b=after_lines, autojunk=False)
+    gaps: list[str] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        if i2 > i1:
+            outside = _first_uncovered_line(i1 + 1, i2, before_spans, before_lines)
+            if outside is not None:
+                gaps.append(f"module-level change at before line {outside}")
+        if j2 > j1:
+            outside = _first_uncovered_line(j1 + 1, j2, after_spans, after_lines)
+            if outside is not None:
+                gaps.append(f"module-level change at after line {outside}")
+        if len(gaps) >= _MAX_FRAGMENT_GAPS:
+            break
+    return gaps
+
+
+def _bounded_unique(reasons: Iterable[str], limit: int = _MAX_FRAGMENT_GAPS) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for reason in reasons:
+        if not reason or reason in seen:
+            continue
+        seen.add(reason)
+        result.append(reason)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _file_fragment_gaps(changed_file: Any) -> list[str]:
+    reasons: list[str] = []
+    before = changed_file.before_source or ""
+    after = changed_file.after_source or ""
+    if not before:
+        reasons.append("added file or empty before source")
+    if not after:
+        reasons.append("deleted file or empty after source")
+    if changed_file.change in {"added", "deleted"}:
+        reasons.append(f"file {changed_file.change}")
+    elif changed_file.change not in {"modified", "unchanged"}:
+        reasons.append(f"file change {changed_file.change}")
+    before_tree: ast.Module | None = None
+    after_tree: ast.Module | None = None
+    if before.strip():
+        before_tree, before_gaps = _module_fragment_gaps(before, "before")
+        reasons.extend(before_gaps)
+    elif before:
+        reasons.append("before source is empty")
+    if after.strip():
+        after_tree, after_gaps = _module_fragment_gaps(after, "after")
+        reasons.extend(after_gaps)
+    elif after:
+        reasons.append("after source is empty")
+    if not changed_file.functions:
+        reasons.append("no function slices")
+    for function in changed_file.functions:
+        if function.qualname == "<module>":
+            reasons.append("module-only or non-function change")
+            continue
+        if function.change == "added":
+            reasons.append(f"added function {function.qualname!r}")
+        elif function.change == "deleted":
+            reasons.append(f"deleted function {function.qualname!r}")
+        elif function.change != "modified":
+            reasons.append(f"function {function.qualname!r} change {function.change}")
+        if "." in function.qualname:
+            reasons.append(f"non-top-level function {function.qualname!r}")
+    if before_tree is not None and after_tree is not None:
+        reasons.extend(_module_level_change_gaps(before, after, before_tree, after_tree))
+    return _bounded_unique(reasons)
+
+
 def analyze_function_obligations(
     function: FunctionSlice,
     *,
     module_source: str | None = None,
     spec: SpecContract | None = None,
+    strict_fragment: bool | None = None,
 ) -> tuple[Obligation, ...]:
     source = module_source if module_source is not None else function.after_source or function.before_source
     tree = _parse(source)
+    subject = f"{function.path}:{function.qualname}"
     if tree is None:
         return (
             Obligation(
                 kind=ObligationKind.UNDEFINED_NAME.value,
                 status=Verdict.UNKNOWN,
-                subject=f"{function.path}:{function.qualname}",
+                subject=subject,
                 detail="candidate source does not parse",
             ),
         )
-    target = None
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name == function.name
-            and function.qualname.endswith(node.name)
-        ):
-            target = node
-            break
-    if target is None:
+    entry = _flatten_functions(tree, source).get(function.qualname)
+    if entry is None:
         return ()
+    target = entry[0]
+    if strict_fragment is None:
+        if function.change != "modified" or not function.before_source or not function.after_source:
+            strict_fragment = False
+        else:
+            _, module_gaps = _module_fragment_gaps(source, "module")
+            strict_fragment = not module_gaps
     statuses = _function_statuses(target, tree, spec)
-    subject = f"{function.path}:{function.qualname}"
-    return tuple(
-        Obligation(
-            kind=kind,
-            status=status,
-            subject=subject,
-            detail=detail,
-            validator="V0",
+    obligations: list[Obligation] = []
+    for kind, (status, detail) in statuses.items():
+        if not strict_fragment and status is Verdict.PROVED:
+            status = Verdict.UNKNOWN
+            detail = "outside strictly certified static fragment; heuristic proof withheld: " + detail
+        obligations.append(
+            Obligation(
+                kind=kind,
+                status=status,
+                subject=subject,
+                detail=detail,
+                validator="V0",
+            )
         )
-        for kind, (status, detail) in statuses.items()
-    )
+    return tuple(obligations)
 
 
 def emit_obligations(delta: DeltaIR, spec: SpecContract | None = None) -> tuple[Obligation, ...]:
@@ -1293,6 +1716,18 @@ def emit_obligations(delta: DeltaIR, spec: SpecContract | None = None) -> tuple[
                 validator="V0",
             )
         )
+        file_gaps = _file_fragment_gaps(changed_file)
+        if file_gaps:
+            result.append(
+                Obligation(
+                    kind=_DYNAMIC_SEMANTICS_KIND,
+                    status=Verdict.UNKNOWN,
+                    subject=changed_file.path,
+                    detail="outside strictly certified static fragment: " + "; ".join(file_gaps),
+                    validator="V0",
+                    evidence=tuple(file_gaps),
+                )
+            )
         if not changed_file.after_source:
             continue
         tree = _parse(changed_file.after_source)
@@ -1306,6 +1741,7 @@ def emit_obligations(delta: DeltaIR, spec: SpecContract | None = None) -> tuple[
                     function,
                     module_source=changed_file.after_source,
                     spec=spec,
+                    strict_fragment=not file_gaps,
                 )
             )
     return tuple(result)
