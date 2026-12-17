@@ -1,0 +1,8 @@
+root ::= ws "{" ws (
+      "\"path\"" ws ":" ws string ws "," ws "\"content\"" ws ":" ws string
+    | "\"content\"" ws ":" ws string ws "," ws "\"path\"" ws ":" ws string
+) ws "}" ws
+string ::= "\"" char* "\""
+char ::= [^"\\] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \t\n]*

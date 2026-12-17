@@ -75,6 +75,8 @@ addopts = "-q"
 line-length = 110
 target-version = "py310"
 src = ["early_agi", "tests"]
+# Historical repo snapshots used as bug slices are intentionally left verbatim.
+extend-exclude = ["benchmarks/netron-fast/slices"]
 
 [tool.ruff.lint]
 # Deliberately narrow: correctness, imports, modern syntax, and a few bugbears.

@@ -1,0 +1,26 @@
+root ::= ws object ws
+object ::= "{" ws (
+      "\"actions\"" ws ":" ws actions ws "," ws "\"done\"" ws ":" ws boolean ws "," ws "\"root_cause\"" ws ":" ws string
+    | "\"actions\"" ws ":" ws actions ws "," ws "\"root_cause\"" ws ":" ws string ws "," ws "\"done\"" ws ":" ws boolean
+    | "\"done\"" ws ":" ws boolean ws "," ws "\"actions\"" ws ":" ws actions ws "," ws "\"root_cause\"" ws ":" ws string
+    | "\"done\"" ws ":" ws boolean ws "," ws "\"root_cause\"" ws ":" ws string ws "," ws "\"actions\"" ws ":" ws actions
+    | "\"root_cause\"" ws ":" ws string ws "," ws "\"actions\"" ws ":" ws actions ws "," ws "\"done\"" ws ":" ws boolean
+    | "\"root_cause\"" ws ":" ws string ws "," ws "\"done\"" ws ":" ws boolean ws "," ws "\"actions\"" ws ":" ws actions
+) ws "}"
+actions ::= "[" ws (action ws)? "]"
+action ::= "{" ws (
+      "\"arguments\"" ws ":" ws arguments ws "," ws "\"tool\"" ws ":" ws tool
+    | "\"tool\"" ws ":" ws tool ws "," ws "\"arguments\"" ws ":" ws arguments
+) ws "}"
+tool ::= "\"read_lines\"" | "\"search_repo\"" | "\"apply_hunk\"" | "\"run_verification\""
+arguments ::= "{" ws (arg_pair (ws "," ws arg_pair)*)? ws "}"
+arg_pair ::= arg_key ws ":" ws arg_value
+arg_key ::= "\"path\"" | "\"start\"" | "\"end\"" | "\"pattern\"" | "\"search_block\"" | "\"replace_block\"" | "\"targets\""
+arg_value ::= string | integer | string_array
+string_array ::= "[" ws (string (ws "," ws string)*)? ws "]"
+integer ::= "-"? ("0" | [1-9] [0-9]*)
+boolean ::= "true" | "false"
+string ::= "\"" char* "\""
+char ::= [^"\\] | "\\" (["\\/bfnrt] | "u" hex hex hex hex)
+hex ::= [0-9a-fA-F]
+ws ::= [ \t\n]*
